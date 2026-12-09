@@ -1,0 +1,325 @@
+package com.example.network
+
+import android.util.Base64
+import com.example.data.ProxyCheckResult
+import com.example.data.ProxyEntity
+import com.example.data.ProxyProtocol
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.Credentials
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.Socket
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
+
+object ProxyChecker {
+    private const val CHECK_HOST = "api.ipify.org"
+    private const val CHECK_PORT = 443
+    private const val TIMEOUT_MS = 8000
+
+    suspend fun checkProxy(proxy: ProxyEntity): ProxyCheckResult = withContext(Dispatchers.IO) {
+        val startMs = System.currentTimeMillis()
+        try {
+            val exitIp = when (proxy.protocolEnum) {
+                ProxyProtocol.HTTP -> checkHttpProxy(proxy)
+                ProxyProtocol.HTTPS -> checkHttpsProxy(proxy)
+                ProxyProtocol.SOCKS5 -> checkSocks5Proxy(proxy)
+            }
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            ProxyCheckResult(
+                isLive = true,
+                latencyMs = elapsed,
+                exitIp = exitIp,
+                error = null
+            )
+        } catch (t: Throwable) {
+            ProxyCheckResult(
+                isLive = false,
+                latencyMs = null,
+                exitIp = null,
+                error = t.message?.take(80) ?: t.javaClass.simpleName
+            )
+        }
+    }
+
+    suspend fun checkDirectExitIp(): String? = withContext(Dispatchers.IO) {
+        val client = OkHttpClient.Builder()
+            .connectTimeout(5000L, TimeUnit.MILLISECONDS)
+            .readTimeout(5000L, TimeUnit.MILLISECONDS)
+            .build()
+        val urls = listOf(
+            "https://$CHECK_HOST/?format=json",
+            "https://1.1.1.1/cdn-cgi/trace"
+        )
+        for (url in urls) {
+            try {
+                val request = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "ProxyPulse-HealthCheck/1.0")
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    if (response.isSuccessful) {
+                        val ip = parseIpFromJsonOrText(response.body?.string().orEmpty())
+                        if (!ip.isNullOrBlank()) return@withContext ip
+                    }
+                }
+            } catch (_: Throwable) {
+                // try next endpoint
+            }
+        }
+        null
+    }
+
+    private fun checkHttpProxy(proxy: ProxyEntity): String {
+        val javaProxy = Proxy(Proxy.Type.HTTP, InetSocketAddress(proxy.host, proxy.port))
+        val clientBuilder = OkHttpClient.Builder()
+            .proxy(javaProxy)
+            .connectTimeout(TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout(TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+            .writeTimeout(TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+
+        if (proxy.username.isNotEmpty() || proxy.password.isNotEmpty()) {
+            val credential = Credentials.basic(proxy.username, proxy.password)
+            clientBuilder.proxyAuthenticator { _, response ->
+                if (response.request.header("Proxy-Authorization") != null) {
+                    null
+                } else {
+                    response.request.newBuilder()
+                        .header("Proxy-Authorization", credential)
+                        .build()
+                }
+            }
+        }
+
+        val client = clientBuilder.build()
+        val urls = listOf(
+            "https://$CHECK_HOST/?format=json",
+            "https://1.1.1.1/cdn-cgi/trace"
+        )
+        var lastError: Throwable? = null
+        for (url in urls) {
+            try {
+                val request = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "ProxyPulse-HealthCheck/1.0")
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IllegalStateException("HTTP ${response.code}")
+                    }
+                    val body = response.body?.string().orEmpty()
+                    val ip = parseIpFromJsonOrText(body)
+                    if (!ip.isNullOrBlank()) return ip
+                }
+            } catch (t: Throwable) {
+                lastError = t
+            }
+        }
+        throw (lastError ?: IllegalStateException("Unable to detect exit IP"))
+    }
+
+    private fun checkHttpsProxy(proxy: ProxyEntity): String {
+        val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+        val rawSocket = Socket()
+        rawSocket.connect(InetSocketAddress(proxy.host, proxy.port), TIMEOUT_MS)
+        rawSocket.soTimeout = TIMEOUT_MS
+
+        val proxyTls = (sslFactory.createSocket(rawSocket, proxy.host, proxy.port, true) as SSLSocket)
+        proxyTls.use { tlsSocket ->
+            tlsSocket.soTimeout = TIMEOUT_MS
+            tlsSocket.startHandshake()
+
+            val out = tlsSocket.outputStream
+            val input = BufferedInputStream(tlsSocket.inputStream)
+
+            val connectReq = buildString {
+                append("CONNECT $CHECK_HOST:$CHECK_PORT HTTP/1.1\r\n")
+                append("Host: $CHECK_HOST:$CHECK_PORT\r\n")
+                if (proxy.username.isNotEmpty() || proxy.password.isNotEmpty()) {
+                    val token = Base64.encodeToString(
+                        "${proxy.username}:${proxy.password}".toByteArray(Charsets.UTF_8),
+                        Base64.NO_WRAP
+                    )
+                    append("Proxy-Authorization: Basic $token\r\n")
+                }
+                append("Proxy-Connection: keep-alive\r\n\r\n")
+            }
+            out.write(connectReq.toByteArray(Charsets.US_ASCII))
+            out.flush()
+
+            val statusHeader = readHttpHeaderBlock(input)
+            val statusLine = statusHeader.lineSequence().firstOrNull().orEmpty()
+            val code = statusLine.split(' ').getOrNull(1)?.toIntOrNull()
+            if (code !in 200..299) {
+                throw IllegalStateException("HTTPS proxy rejected: $statusLine")
+            }
+
+            val innerTls = sslFactory.createSocket(tlsSocket, CHECK_HOST, CHECK_PORT, true) as SSLSocket
+            innerTls.use { targetSocket ->
+                targetSocket.soTimeout = TIMEOUT_MS
+                targetSocket.startHandshake()
+                val req = "GET /?format=json HTTP/1.1\r\nHost: $CHECK_HOST\r\nConnection: close\r\n\r\n"
+                targetSocket.outputStream.write(req.toByteArray(Charsets.US_ASCII))
+                targetSocket.outputStream.flush()
+                val responseText = targetSocket.inputStream.bufferedReader().readText()
+                val body = responseText.substringAfter("\r\n\r\n", responseText)
+                return parseIpFromJsonOrText(body) ?: "Verified"
+            }
+        }
+    }
+
+    private fun checkSocks5Proxy(proxy: ProxyEntity): String {
+        val socket = Socket()
+        socket.connect(InetSocketAddress(proxy.host, proxy.port), TIMEOUT_MS)
+        socket.soTimeout = TIMEOUT_MS
+
+        socket.use { tcp ->
+            val out = tcp.outputStream
+            val input = tcp.inputStream
+
+            performSocks5Handshake(
+                input = input,
+                out = out,
+                targetHost = CHECK_HOST,
+                targetPort = CHECK_PORT,
+                username = proxy.username,
+                password = proxy.password
+            )
+
+            val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+            val tlsSocket = sslFactory.createSocket(tcp, CHECK_HOST, CHECK_PORT, true) as SSLSocket
+            tlsSocket.use { inner ->
+                inner.soTimeout = TIMEOUT_MS
+                inner.startHandshake()
+                val req = "GET /?format=json HTTP/1.1\r\nHost: $CHECK_HOST\r\nConnection: close\r\n\r\n"
+                inner.outputStream.write(req.toByteArray(Charsets.US_ASCII))
+                inner.outputStream.flush()
+                val responseText = inner.inputStream.bufferedReader().readText()
+                val body = responseText.substringAfter("\r\n\r\n", responseText)
+                return parseIpFromJsonOrText(body) ?: "Verified"
+            }
+        }
+    }
+
+    internal fun performSocks5Handshake(
+        input: InputStream,
+        out: OutputStream,
+        targetHost: String,
+        targetPort: Int,
+        username: String,
+        password: String
+    ) {
+        val hasCreds = username.isNotEmpty() || password.isNotEmpty()
+        if (hasCreds) {
+            out.write(byteArrayOf(0x05, 0x02, 0x00, 0x02))
+        } else {
+            out.write(byteArrayOf(0x05, 0x01, 0x00))
+        }
+        out.flush()
+
+        val greetingReply = readExactBytes(input, 2)
+        if (greetingReply[0] != 0x05.toByte()) {
+            throw IllegalStateException("Invalid SOCKS5 version")
+        }
+        when (greetingReply[1].toInt() and 0xFF) {
+            0x00 -> Unit // No auth required
+            0x02 -> {
+                if (!hasCreds) throw IllegalStateException("SOCKS5 requires auth")
+                val uBytes = username.toByteArray(Charsets.UTF_8)
+                val pBytes = password.toByteArray(Charsets.UTF_8)
+                val authBuf = ByteArrayOutputStream().apply {
+                    write(0x01)
+                    write(uBytes.size.coerceAtMost(255))
+                    write(uBytes, 0, uBytes.size.coerceAtMost(255))
+                    write(pBytes.size.coerceAtMost(255))
+                    write(pBytes, 0, pBytes.size.coerceAtMost(255))
+                }.toByteArray()
+                out.write(authBuf)
+                out.flush()
+                val authReply = readExactBytes(input, 2)
+                if (authReply[1] != 0x00.toByte()) {
+                    throw IllegalStateException("SOCKS5 auth failed")
+                }
+            }
+            0xFF -> throw IllegalStateException("SOCKS5 no acceptable auth method")
+            else -> throw IllegalStateException("Unsupported SOCKS5 auth method")
+        }
+
+        val hostBytes = targetHost.toByteArray(Charsets.US_ASCII)
+        val connectPacket = ByteArrayOutputStream().apply {
+            write(0x05) // VER
+            write(0x01) // CMD: CONNECT
+            write(0x00) // RSV
+            write(0x03) // ATYP: DOMAINNAME
+            write(hostBytes.size.coerceAtMost(255))
+            write(hostBytes, 0, hostBytes.size.coerceAtMost(255))
+            write((targetPort ushr 8) and 0xFF)
+            write(targetPort and 0xFF)
+        }.toByteArray()
+        out.write(connectPacket)
+        out.flush()
+
+        val replyHead = readExactBytes(input, 4)
+        val rep = replyHead[1].toInt() and 0xFF
+        if (rep != 0x00) {
+            throw IllegalStateException("SOCKS5 CONNECT failed (code $rep)")
+        }
+        when (replyHead[3].toInt() and 0xFF) {
+            0x01 -> readExactBytes(input, 4 + 2)
+            0x03 -> {
+                val len = input.read()
+                if (len > 0) readExactBytes(input, len + 2)
+            }
+            0x04 -> readExactBytes(input, 16 + 2)
+        }
+    }
+
+    internal fun readExactBytes(input: InputStream, count: Int): ByteArray {
+        val buf = ByteArray(count)
+        var offset = 0
+        while (offset < count) {
+            val read = input.read(buf, offset, count - offset)
+            if (read < 0) throw IllegalStateException("Unexpected EOF from proxy")
+            offset += read
+        }
+        return buf
+    }
+
+    internal fun readHttpHeaderBlock(input: BufferedInputStream): String {
+        val baos = ByteArrayOutputStream()
+        var prev1 = -1
+        var prev2 = -1
+        var prev3 = -1
+        while (true) {
+            val b = input.read()
+            if (b == -1) break
+            baos.write(b)
+            if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) {
+                break
+            }
+            if (baos.size() > 32768) break
+            prev3 = prev2
+            prev2 = prev1
+            prev1 = b
+        }
+        return baos.toString(Charsets.ISO_8859_1.name())
+    }
+
+    private fun parseIpFromJsonOrText(body: String): String? {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return null
+        return runCatching {
+            val json = JSONObject(trimmed)
+            json.optString("ip").takeIf { it.isNotBlank() }
+        }.getOrNull() ?: Regex("""\b(?:\d{1,3}\.){3}\d{1,3}\b""").find(trimmed)?.value
+    }
+}

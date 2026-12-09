@@ -1,0 +1,291 @@
+package com.example.ui
+
+import android.app.Application
+import android.widget.FrameLayout
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.browser.BrowserSessionManager
+import com.example.browser.RunnerSessionState
+import com.example.data.AppDatabase
+import com.example.data.CookieParser
+import com.example.data.ProxyEntity
+import com.example.data.ProxyParser
+import com.example.data.ProxyProtocol
+import com.example.data.ProxyRepository
+import com.example.data.ProxyStatus
+import com.example.data.RunnerSettings
+import com.example.data.TrafficSource
+import com.example.data.UrlParser
+import com.example.network.LocalProxyServer
+import com.example.network.ProxyChecker
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val database = AppDatabase.getInstance(application)
+    private val repository = ProxyRepository(application, database.proxyDao())
+    private val localProxyServer = LocalProxyServer()
+    val browserManager = BrowserSessionManager(application, localProxyServer)
+
+    val proxies: StateFlow<List<ProxyEntity>> = repository.allProxies
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val settings: StateFlow<RunnerSettings> = repository.settings
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), RunnerSettings())
+
+    val sessionState: StateFlow<RunnerSessionState> = browserManager.sessionState
+
+    val requestsRouted: StateFlow<Long> = localProxyServer.requestsRouted
+
+    private val _isCheckingAll = MutableStateFlow(false)
+    val isCheckingAll: StateFlow<Boolean> = _isCheckingAll.asStateFlow()
+
+    private val _inspectedSlotIndex = MutableStateFlow<Int?>(null)
+    val inspectedSlotIndex: StateFlow<Int?> = _inspectedSlotIndex.asStateFlow()
+
+    private val _uiMessage = MutableStateFlow<String?>(null)
+    val uiMessage: StateFlow<String?> = _uiMessage.asStateFlow()
+
+    fun clearMessage() {
+        _uiMessage.value = null
+    }
+
+    fun updateTargetUrl(url: String) {
+        viewModelScope.launch {
+            repository.saveTargetUrl(url)
+        }
+    }
+
+    fun selectProfileCount(count: Int) {
+        if (count !in listOf(5, 10, 20)) return
+        viewModelScope.launch {
+            repository.saveProfileCount(count)
+        }
+    }
+
+    fun setAllowDirectFallback(allow: Boolean) {
+        viewModelScope.launch {
+            repository.saveAllowDirectFallback(allow)
+        }
+    }
+
+    fun selectTrafficSource(source: TrafficSource) {
+        viewModelScope.launch {
+            repository.saveTrafficSource(source)
+        }
+    }
+
+    fun setCookiesEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.saveCookiesEnabled(enabled)
+            val parsed = if (enabled) CookieParser.parse(settings.value.rawCookies) else emptyList()
+            browserManager.updateLiveCookies(parsed)
+        }
+    }
+
+    fun saveAndApplyCookies(rawCookies: String, enableImmediately: Boolean = true) {
+        val parsed = CookieParser.parse(rawCookies)
+        viewModelScope.launch {
+            repository.saveRawCookies(rawCookies)
+            val shouldEnable = if (parsed.isNotEmpty() && enableImmediately) true else settings.value.cookiesEnabled
+            if (shouldEnable != settings.value.cookiesEnabled) {
+                repository.saveCookiesEnabled(shouldEnable)
+            }
+            val activeCookies = if (shouldEnable) parsed else emptyList()
+            browserManager.updateLiveCookies(activeCookies)
+            _uiMessage.value = if (parsed.isEmpty()) {
+                "Cleared custom cookies."
+            } else {
+                "Saved ${parsed.size} cookie(s) for browser sessions."
+            }
+        }
+    }
+
+    fun injectCookiesToSlot(slotIndex: Int, rawCookies: String) {
+        val parsed = CookieParser.parse(rawCookies)
+        if (parsed.isEmpty()) {
+            _uiMessage.value = "Enter valid cookies (name=value or JSON format)."
+            return
+        }
+        browserManager.injectCookiesIntoSlot(slotIndex, parsed)
+        _uiMessage.value = "Added ${parsed.size} cookie(s) to Browser #$slotIndex."
+    }
+
+    suspend fun readSlotCookies(slotIndex: Int): String = browserManager.readSlotCookies(slotIndex)
+
+    fun addSingleProxy(
+        host: String,
+        portText: String,
+        protocol: ProxyProtocol,
+        username: String,
+        password: String
+    ) {
+        val cleanHost = host.trim()
+        val port = portText.trim().toIntOrNull()
+        if (cleanHost.isEmpty() || port == null || port !in 1..65535) {
+            _uiMessage.value = "Enter a valid host and port (1-65535)."
+            return
+        }
+
+        viewModelScope.launch {
+            val entity = ProxyEntity(
+                host = cleanHost,
+                port = port,
+                protocol = protocol.name,
+                username = username.trim(),
+                password = password.trim(),
+                status = ProxyStatus.CHECKING.name
+            )
+            val newId = repository.addProxy(entity)
+            val saved = entity.copy(id = newId)
+            val result = ProxyChecker.checkProxy(saved)
+            repository.updateCheckResult(newId, result)
+            _uiMessage.value = if (result.isLive) {
+                "Proxy $cleanHost:$port is LIVE (${result.latencyMs}ms)"
+            } else {
+                "Proxy $cleanHost:$port is DEAD (${result.error ?: "unreachable"})"
+            }
+        }
+    }
+
+    fun addBulkProxies(rawLines: String, defaultProtocol: ProxyProtocol) {
+        val parsed = ProxyParser.parseLines(rawLines, defaultProtocol)
+        if (parsed.isEmpty()) {
+            _uiMessage.value = "No valid proxies found. Use host:port or protocol://user:pass@host:port"
+            return
+        }
+
+        viewModelScope.launch {
+            repository.addProxies(parsed)
+            _uiMessage.value = "Added ${parsed.size} proxies. Checking live status..."
+            checkAllProxies()
+        }
+    }
+
+    fun checkProxy(proxy: ProxyEntity) {
+        viewModelScope.launch {
+            repository.markChecking(proxy.id)
+            val result = ProxyChecker.checkProxy(proxy)
+            repository.updateCheckResult(proxy.id, result)
+        }
+    }
+
+    fun checkAllProxies() {
+        if (_isCheckingAll.value) return
+        viewModelScope.launch {
+            _isCheckingAll.value = true
+            try {
+                val all = repository.getAllProxiesSnapshot()
+                if (all.isEmpty()) {
+                    _uiMessage.value = "Add at least one proxy first."
+                    return@launch
+                }
+                val semaphore = Semaphore(6)
+                all.forEach { repository.markChecking(it.id) }
+                val results = all.map { proxy ->
+                    async {
+                        semaphore.withPermit {
+                            val res = ProxyChecker.checkProxy(proxy)
+                            repository.updateCheckResult(proxy.id, res)
+                            res.isLive
+                        }
+                    }
+                }.awaitAll()
+                val liveCount = results.count { it }
+                _uiMessage.value = "Check complete: $liveCount/${all.size} proxies LIVE"
+            } finally {
+                _isCheckingAll.value = false
+            }
+        }
+    }
+
+    fun deleteProxy(id: Long) {
+        viewModelScope.launch {
+            repository.deleteProxy(id)
+        }
+    }
+
+    fun clearDeadProxies() {
+        viewModelScope.launch {
+            repository.deleteDeadProxies()
+            _uiMessage.value = "Removed all dead proxies."
+        }
+    }
+
+    fun toggleStartStop() {
+        if (sessionState.value.isRunning) {
+            stopAutomation()
+        } else {
+            startAutomation()
+        }
+    }
+
+    fun startAutomation() {
+        val currentSettings = settings.value
+        val parsedUrls = UrlParser.parseLinks(currentSettings.targetUrl)
+        if (parsedUrls.isEmpty()) {
+            _uiMessage.value = "Please enter at least one valid target link first."
+            return
+        }
+        val liveList = proxies.value.filter { it.statusEnum == ProxyStatus.LIVE }
+        if (liveList.isEmpty() && !currentSettings.allowDirectFallback) {
+            _uiMessage.value = "No LIVE proxies found. Verify a proxy or enable Direct Fallback."
+            return
+        }
+
+        val customCookies = if (currentSettings.cookiesEnabled) {
+            CookieParser.parse(currentSettings.rawCookies)
+        } else {
+            emptyList()
+        }
+
+        browserManager.startAutomation(
+            targetUrls = parsedUrls,
+            profileCount = currentSettings.profileCount,
+            liveProxies = liveList,
+            customCookies = customCookies,
+            trafficSource = currentSettings.trafficSource
+        )
+    }
+
+    fun stopAutomation() {
+        _inspectedSlotIndex.value = null
+        browserManager.stopAutomation()
+    }
+
+    fun openInspector(slotIndex: Int) {
+        _inspectedSlotIndex.value = slotIndex
+    }
+
+    fun closeInspector() {
+        val currentSlot = _inspectedSlotIndex.value ?: return
+        _inspectedSlotIndex.value = null
+        browserManager.detachInspectorHost(currentSlot)
+    }
+
+    fun registerBackgroundHost(container: FrameLayout) {
+        browserManager.registerBackgroundHost(container)
+    }
+
+    fun attachInspectorHost(slotIndex: Int, container: FrameLayout) {
+        browserManager.attachInspectorHost(slotIndex, container)
+    }
+
+    fun refreshBrowserIp(slotIndex: Int) {
+        browserManager.refreshBrowserWithNewIp(slotIndex)
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        browserManager.stopAutomation()
+    }
+}

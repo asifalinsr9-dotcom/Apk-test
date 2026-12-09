@@ -1,0 +1,122 @@
+package com.example
+
+import com.example.browser.FingerprintGenerator
+import com.example.data.ProxyParser
+import com.example.data.ProxyProtocol
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ProxyAndFingerprintTest {
+
+    @Test
+    fun parseLines_supportsHttpHttpsSocks5AndAuthFormats() {
+        val raw = """
+            http://10.0.0.1:8080
+            https://user1:pass1@10.0.0.2:443
+            socks5://user2:pass2@10.0.0.3:1080
+            10.0.0.4:3128:u4:p4
+            10.0.0.5:8888
+        """.trimIndent()
+
+        val parsed = ProxyParser.parseLines(raw, ProxyProtocol.HTTP)
+        assertEquals(5, parsed.size)
+
+        assertEquals(ProxyProtocol.HTTP, parsed[0].protocolEnum)
+        assertEquals("10.0.0.1", parsed[0].host)
+        assertEquals(8080, parsed[0].port)
+
+        assertEquals(ProxyProtocol.HTTPS, parsed[1].protocolEnum)
+        assertEquals("user1", parsed[1].username)
+        assertEquals("pass1", parsed[1].password)
+
+        assertEquals(ProxyProtocol.SOCKS5, parsed[2].protocolEnum)
+        assertEquals(1080, parsed[2].port)
+        assertEquals("user2", parsed[2].username)
+
+        assertEquals("u4", parsed[3].username)
+        assertEquals("p4", parsed[3].password)
+
+        assertEquals(ProxyProtocol.HTTP, parsed[4].protocolEnum)
+        assertEquals(8888, parsed[4].port)
+    }
+
+    @Test
+    fun fingerprintGenerator_createsUniqueRandomizedIdentitiesPerProfile() {
+        val profiles = (1..20).map { idx ->
+            FingerprintGenerator.generate(cycleNumber = 1, profileIndex = idx)
+        }
+        val deviceIds = profiles.map { it.deviceId }.toSet()
+        val canvasSeeds = profiles.map { it.canvasNoiseSeed }.toSet()
+
+        assertEquals(20, deviceIds.size)
+        assertTrue(canvasSeeds.size >= 18)
+
+        val script = profiles.first().buildInjectionScript(isolateStorage = true)
+        assertTrue(script.contains("WebGLRenderingContext"))
+        assertTrue(script.contains("toDataURL"))
+        assertTrue(script.contains("visibilityState"))
+        assertTrue(script.contains("localStorage"))
+        assertTrue(script.contains(profiles.first().deviceId))
+
+        val nextCycleProfile = FingerprintGenerator.generate(cycleNumber = 2, profileIndex = 1)
+        assertNotEquals(profiles.first().deviceId, nextCycleProfile.deviceId)
+    }
+
+    @Test
+    fun urlParser_handlesSingleAndHundredBulkLinks() {
+        val single = com.example.data.UrlParser.parseLinks("example.com/home")
+        assertEquals(listOf("https://example.com/home"), single)
+
+        val hundredRaw = (1..100).joinToString("\n") { "https://site$it.example.com/page-$it" }
+        val hundred = com.example.data.UrlParser.parseLinks(hundredRaw)
+        assertEquals(100, hundred.size)
+        assertEquals("https://site1.example.com/page-1", hundred.first())
+        assertEquals("https://site100.example.com/page-100", hundred.last())
+    }
+
+    @Test
+    fun cookieParser_and_fingerprintInjection_workForHeaderAndNetscapeFormats() {
+        val headerCookies = com.example.data.CookieParser.parse("session_id=xyz123; consent=accepted; Path=/")
+        assertEquals(2, headerCookies.size)
+        assertEquals("session_id", headerCookies[0].name)
+        assertEquals("xyz123", headerCookies[0].value)
+
+        val netscape = ".example.com\tTRUE\t/\tFALSE\t1893456000\tauth_token\tsecret_99"
+        val netscapeCookies = com.example.data.CookieParser.parse(netscape)
+        assertEquals(1, netscapeCookies.size)
+        assertEquals("auth_token", netscapeCookies[0].name)
+        assertEquals(".example.com", netscapeCookies[0].domain)
+
+        val fp = FingerprintGenerator.generate(cycleNumber = 1, profileIndex = 1)
+        val js = fp.buildInjectionScript(isolateStorage = true, customCookies = headerCookies + netscapeCookies)
+        assertTrue(js.contains("session_id"))
+        assertTrue(js.contains("auth_token"))
+        assertTrue(js.contains("__ppInjectCookies"))
+    }
+
+    @Test
+    fun trafficSource_presetsAndReferrerInjection_matchAnalyticsSources() {
+        assertEquals("https://www.google.com/", com.example.data.TrafficSource.GOOGLE_SEARCH.referrerUrl)
+        assertEquals("https://www.bing.com/", com.example.data.TrafficSource.BING_SEARCH.referrerUrl)
+        assertEquals("https://l.facebook.com/", com.example.data.TrafficSource.FACEBOOK.referrerUrl)
+        assertEquals("https://www.pinterest.com/", com.example.data.TrafficSource.PINTEREST.referrerUrl)
+        assertEquals("https://t.co/", com.example.data.TrafficSource.TWITTER.referrerUrl)
+        assertEquals(null, com.example.data.TrafficSource.DIRECT.referrerUrl)
+
+        val fp = FingerprintGenerator.generate(cycleNumber = 1, profileIndex = 1)
+        val googleJs = fp.buildInjectionScript(
+            isolateStorage = true,
+            trafficReferrer = com.example.data.TrafficSource.GOOGLE_SEARCH.referrerUrl
+        )
+        assertTrue(googleJs.contains("Document.prototype, 'referrer'"))
+        assertTrue(googleJs.contains("https://www.google.com/"))
+
+        val directJs = fp.buildInjectionScript(
+            isolateStorage = true,
+            trafficReferrer = com.example.data.TrafficSource.DIRECT.referrerUrl
+        )
+        assertTrue(!directJs.contains("Document.prototype, 'referrer'"))
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "ProxyPulse",
+  "description": "Multi-profile proxy-routed in-app browser runner with HTTP, HTTPS, and SOCKS5 live checking, randomized fingerprints, and human-like scroll automation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

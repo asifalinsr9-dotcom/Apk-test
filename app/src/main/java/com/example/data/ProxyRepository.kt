@@ -1,0 +1,133 @@
+package com.example.data
+
+import android.content.Context
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.map
+import java.io.IOException
+
+private val Context.dataStore by preferencesDataStore(
+    name = "runner_prefs",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
+)
+
+data class RunnerSettings(
+    val targetUrl: String = "https://example.com",
+    val profileCount: Int = 5,
+    val allowDirectFallback: Boolean = true,
+    val cookiesEnabled: Boolean = false,
+    val rawCookies: String = "",
+    val trafficSource: TrafficSource = TrafficSource.GOOGLE_SEARCH
+)
+
+class ProxyRepository(
+    private val context: Context,
+    private val proxyDao: ProxyDao
+) {
+    private object Keys {
+        val TARGET_URL = stringPreferencesKey("target_url")
+        val PROFILE_COUNT = intPreferencesKey("profile_count")
+        val ALLOW_DIRECT_FALLBACK = booleanPreferencesKey("allow_direct_fallback")
+        val COOKIES_ENABLED = booleanPreferencesKey("cookies_enabled")
+        val RAW_COOKIES = stringPreferencesKey("raw_cookies")
+        val TRAFFIC_SOURCE = stringPreferencesKey("traffic_source")
+    }
+
+    val allProxies: Flow<List<ProxyEntity>> = proxyDao.observeAllProxies()
+        .catch { emit(emptyList()) }
+    val liveProxies: Flow<List<ProxyEntity>> = proxyDao.observeLiveProxies()
+        .catch { emit(emptyList()) }
+
+    val settings: Flow<RunnerSettings> = context.dataStore.data
+        .catch { e ->
+            if (e is IOException) emit(emptyPreferences()) else emit(emptyPreferences())
+        }
+        .map { prefs ->
+            val savedSource = prefs[Keys.TRAFFIC_SOURCE]?.let { name ->
+                runCatching { TrafficSource.valueOf(name) }.getOrNull()
+            } ?: TrafficSource.GOOGLE_SEARCH
+            RunnerSettings(
+                targetUrl = prefs[Keys.TARGET_URL] ?: "https://example.com",
+                profileCount = (prefs[Keys.PROFILE_COUNT] ?: 5).let { if (it in listOf(5, 10, 20)) it else 5 },
+                allowDirectFallback = prefs[Keys.ALLOW_DIRECT_FALLBACK] ?: true,
+                cookiesEnabled = prefs[Keys.COOKIES_ENABLED] ?: false,
+                rawCookies = prefs[Keys.RAW_COOKIES] ?: "",
+                trafficSource = savedSource
+            )
+        }
+
+    suspend fun getAllProxiesSnapshot(): List<ProxyEntity> = proxyDao.getAllProxiesSnapshot()
+
+    suspend fun addProxy(proxy: ProxyEntity): Long = proxyDao.insertProxy(proxy)
+
+    suspend fun addProxies(proxies: List<ProxyEntity>) = proxyDao.insertProxies(proxies)
+
+    suspend fun markChecking(id: Long) {
+        proxyDao.updateCheckStatus(
+            id = id,
+            status = ProxyStatus.CHECKING.name,
+            latencyMs = null,
+            exitIp = null,
+            checkedAt = null,
+            error = null
+        )
+    }
+
+    suspend fun updateCheckResult(id: Long, result: ProxyCheckResult) {
+        proxyDao.updateCheckStatus(
+            id = id,
+            status = if (result.isLive) ProxyStatus.LIVE.name else ProxyStatus.DEAD.name,
+            latencyMs = result.latencyMs,
+            exitIp = result.exitIp,
+            checkedAt = System.currentTimeMillis(),
+            error = result.error
+        )
+    }
+
+    suspend fun deleteProxy(id: Long) = proxyDao.deleteProxyById(id)
+
+    suspend fun deleteDeadProxies() = proxyDao.deleteDeadProxies()
+
+    suspend fun saveTargetUrl(url: String) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.TARGET_URL] = url
+        }
+    }
+
+    suspend fun saveProfileCount(count: Int) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.PROFILE_COUNT] = count
+        }
+    }
+
+    suspend fun saveAllowDirectFallback(allow: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.ALLOW_DIRECT_FALLBACK] = allow
+        }
+    }
+
+    suspend fun saveCookiesEnabled(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.COOKIES_ENABLED] = enabled
+        }
+    }
+
+    suspend fun saveRawCookies(raw: String) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.RAW_COOKIES] = raw
+        }
+    }
+
+    suspend fun saveTrafficSource(source: TrafficSource) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.TRAFFIC_SOURCE] = source.name
+        }
+    }
+}
