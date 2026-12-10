@@ -26,6 +26,13 @@ object ProxyChecker {
     private const val CHECK_PORT = 443
     private const val TIMEOUT_MS = 8000
 
+    private val CHECK_URLS = listOf(
+        "https://www.cloudflare.com/cdn-cgi/trace",
+        "https://$CHECK_HOST/?format=json",
+        "https://ipinfo.io/ip",
+        "https://1.1.1.1/cdn-cgi/trace"
+    )
+
     suspend fun checkProxy(proxy: ProxyEntity): ProxyCheckResult = withContext(Dispatchers.IO) {
         val startMs = System.currentTimeMillis()
         try {
@@ -56,27 +63,28 @@ object ProxyChecker {
             .connectTimeout(5000L, TimeUnit.MILLISECONDS)
             .readTimeout(5000L, TimeUnit.MILLISECONDS)
             .build()
-        val urls = listOf(
-            "https://$CHECK_HOST/?format=json",
-            "https://1.1.1.1/cdn-cgi/trace"
-        )
-        for (url in urls) {
-            try {
-                val request = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", "ProxyPulse-HealthCheck/1.0")
-                    .build()
-                client.newCall(request).execute().use { response ->
-                    if (response.isSuccessful) {
-                        val ip = parseIpFromJsonOrText(response.body?.string().orEmpty())
-                        if (!ip.isNullOrBlank()) return@withContext ip
+        try {
+            for (url in CHECK_URLS) {
+                try {
+                    val request = Request.Builder()
+                        .url(url)
+                        .header("User-Agent", "ProxyPulse-HealthCheck/1.0")
+                        .header("Connection", "close")
+                        .build()
+                    client.newCall(request).execute().use { response ->
+                        if (response.isSuccessful) {
+                            val ip = parseIpFromJsonOrText(response.body?.string().orEmpty())
+                            if (!ip.isNullOrBlank()) return@withContext ip
+                        }
                     }
+                } catch (_: Throwable) {
+                    // try next endpoint
                 }
-            } catch (_: Throwable) {
-                // try next endpoint
             }
+            null
+        } finally {
+            runCatching { client.connectionPool.evictAll() }
         }
-        null
     }
 
     private fun checkHttpProxy(proxy: ProxyEntity): String {
@@ -101,30 +109,31 @@ object ProxyChecker {
         }
 
         val client = clientBuilder.build()
-        val urls = listOf(
-            "https://$CHECK_HOST/?format=json",
-            "https://1.1.1.1/cdn-cgi/trace"
-        )
-        var lastError: Throwable? = null
-        for (url in urls) {
-            try {
-                val request = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", "ProxyPulse-HealthCheck/1.0")
-                    .build()
-                client.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        throw IllegalStateException("HTTP ${response.code}")
+        try {
+            var lastError: Throwable? = null
+            for (url in CHECK_URLS) {
+                try {
+                    val request = Request.Builder()
+                        .url(url)
+                        .header("User-Agent", "ProxyPulse-HealthCheck/1.0")
+                        .header("Connection", "close")
+                        .build()
+                    client.newCall(request).execute().use { response ->
+                        if (!response.isSuccessful) {
+                            throw IllegalStateException("HTTP ${response.code}")
+                        }
+                        val body = response.body?.string().orEmpty()
+                        val ip = parseIpFromJsonOrText(body)
+                        if (!ip.isNullOrBlank()) return ip
                     }
-                    val body = response.body?.string().orEmpty()
-                    val ip = parseIpFromJsonOrText(body)
-                    if (!ip.isNullOrBlank()) return ip
+                } catch (t: Throwable) {
+                    lastError = t
                 }
-            } catch (t: Throwable) {
-                lastError = t
             }
+            throw (lastError ?: IllegalStateException("Unable to detect exit IP"))
+        } finally {
+            runCatching { client.connectionPool.evictAll() }
         }
-        throw (lastError ?: IllegalStateException("Unable to detect exit IP"))
     }
 
     private fun checkHttpsProxy(proxy: ProxyEntity): String {
@@ -316,12 +325,87 @@ object ProxyChecker {
         return baos.toString(Charsets.ISO_8859_1.name())
     }
 
-    private fun parseIpFromJsonOrText(body: String): String? {
+    internal fun parseIpFromJsonOrText(body: String): String? {
         val trimmed = body.trim()
         if (trimmed.isEmpty()) return null
-        return runCatching {
-            val json = JSONObject(trimmed)
-            json.optString("ip").takeIf { it.isNotBlank() }
-        }.getOrNull() ?: Regex("""\b(?:\d{1,3}\.){3}\d{1,3}\b""").find(trimmed)?.value
+
+        // 1. Cloudflare /cdn-cgi/trace format puts "h=1.1.1.1" BEFORE "ip=<real_exit_ip>".
+        // Always extract the explicit "ip=..." line first so "h=1.1.1.1" is never picked.
+        val traceIp = Regex("""(?m)^ip\s*=\s*([^\s]+)\s*$""")
+            .find(trimmed)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.trim()
+        if (traceIp != null && isValidPublicExitIp(traceIp)) {
+            return traceIp
+        }
+
+        // 2. JSON format (e.g. {"ip":"203.0.113.5"}) - pure regex works identically in JVM tests & Android
+        val jsonRegexIp = Regex(""""ip"\s*:\s*"([^"]+)"""")
+            .find(trimmed)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.trim()
+        if (jsonRegexIp != null && isValidPublicExitIp(jsonRegexIp)) {
+            return jsonRegexIp
+        }
+
+        val jsonObjectIp = runCatching {
+            JSONObject(trimmed).optString("ip").trim()
+        }.getOrNull()
+        if (jsonObjectIp != null && isValidPublicExitIp(jsonObjectIp)) {
+            return jsonObjectIp
+        }
+
+        // 3. Plain-text IPv4 fallback (e.g. ipinfo.io/ip), skipping any non-public or DNS dummy IPs
+        val ipv4Match = Regex("""\b(?:\d{1,3}\.){3}\d{1,3}\b""")
+            .findAll(trimmed)
+            .map { it.value }
+            .firstOrNull { isValidPublicExitIp(it) }
+        if (ipv4Match != null) {
+            return ipv4Match
+        }
+
+        // 4. Single-token IPv6 fallback (e.g. ipinfo.io/ip on an IPv6 proxy)
+        val firstToken = trimmed.lineSequence().firstOrNull()?.trim().orEmpty()
+        if (firstToken.contains(':') &&
+            !firstToken.contains(' ') &&
+            isValidPublicExitIp(firstToken)
+        ) {
+            return firstToken
+        }
+
+        return null
+    }
+
+    internal fun isValidPublicExitIp(ip: String): Boolean {
+        val candidate = ip.trim()
+        if (candidate.isEmpty()) return false
+        val lower = candidate.lowercase()
+        if (lower in setOf("1.1.1.1", "1.0.0.1", "0.0.0.0", "8.8.8.8", "8.8.4.4", "9.9.9.9", "::1", "::")) {
+            return false
+        }
+
+        val ipv4Parts = candidate.split('.')
+        if (ipv4Parts.size == 4) {
+            val octets = ipv4Parts.map { it.toIntOrNull() ?: return false }
+            if (octets.any { it !in 0..255 }) return false
+            val (a, b, _, _) = octets
+            if (a == 0 || a == 10 || a == 127) return false
+            if (a == 169 && b == 254) return false
+            if (a == 192 && b == 168) return false
+            if (a == 172 && b in 16..31) return false
+            return true
+        }
+
+        // Basic IPv6 validation
+        if (candidate.contains(':')) {
+            if (lower.startsWith("fe80:") || lower.startsWith("fc") || lower.startsWith("fd")) {
+                return false
+            }
+            return candidate.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' }
+        }
+
+        return false
     }
 }

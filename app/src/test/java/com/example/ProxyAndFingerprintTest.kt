@@ -167,4 +167,32 @@ class ProxyAndFingerprintTest {
         assertTrue(js.contains("__ppAnalyticsBridge"))
         assertTrue(js.contains("sendBeacon"))
     }
+
+    @Test
+    fun proxyChecker_extractsRealExitIpFromCloudflareTraceAndNot1111() {
+        val webshare = ProxyParser.parseLines("p.webshare.io:80:unifwmgf-CA-rotate:hqzgj1wpiqpi", ProxyProtocol.HTTP)
+        assertEquals(1, webshare.size)
+        assertEquals("p.webshare.io", webshare[0].host)
+        assertEquals(80, webshare[0].port)
+        assertEquals("unifwmgf-CA-rotate", webshare[0].username)
+        assertEquals("hqzgj1wpiqpi", webshare[0].password)
+
+        val traceBody = """
+            fl=29f412
+            h=1.1.1.1
+            ip=142.118.45.99
+            ts=1733800000.123
+            visit_scheme=https
+            colo=YYZ
+        """.trimIndent()
+        assertEquals("142.118.45.99", com.example.network.ProxyChecker.parseIpFromJsonOrText(traceBody))
+
+        val traceMissingIp = "fl=29f412\nh=1.1.1.1\ncolo=YYZ"
+        assertEquals(null, com.example.network.ProxyChecker.parseIpFromJsonOrText(traceMissingIp))
+
+        assertEquals("198.51.100.7", com.example.network.ProxyChecker.parseIpFromJsonOrText("""{"ip":"198.51.100.7"}"""))
+        assertEquals("142.118.12.34", com.example.network.ProxyChecker.parseIpFromJsonOrText("142.118.12.34\n"))
+        assertEquals(null, com.example.network.ProxyChecker.parseIpFromJsonOrText("1.1.1.1"))
+        assertEquals(null, com.example.network.ProxyChecker.parseIpFromJsonOrText("192.168.1.10"))
+    }
 }
