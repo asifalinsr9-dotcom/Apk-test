@@ -119,4 +119,52 @@ class ProxyAndFingerprintTest {
         )
         assertTrue(!directJs.contains("Document.prototype, 'referrer'"))
     }
+
+    @Test
+    fun userAgentPool_loadsAll1207AndServesUniqueAgentsPerBrowser() {
+        assertEquals(1207, FingerprintGenerator.userAgentPoolSize)
+
+        val generatedUas = (1..100).map { idx ->
+            FingerprintGenerator.generate(cycleNumber = idx, profileIndex = (idx % 20) + 1).userAgent
+        }
+        assertEquals(100, generatedUas.toSet().size)
+    }
+
+    @Test
+    fun localProxyServer_roundRobinsDistinctIpsWhenConnectOmitsUserAgent() {
+        val server = com.example.network.LocalProxyServer()
+        val p1 = com.example.data.ProxyEntity(id = 1, host = "1.1.1.1", port = 8080, exitIp = "198.51.100.1")
+        val p2Dup = com.example.data.ProxyEntity(id = 2, host = "2.2.2.2", port = 8080, exitIp = "198.51.100.1")
+        val p3 = com.example.data.ProxyEntity(id = 3, host = "3.3.3.3", port = 8080, exitIp = "203.0.113.2")
+        val p4 = com.example.data.ProxyEntity(id = 4, host = "4.4.4.4", port = 8080, exitIp = "192.0.2.3")
+
+        server.updateRoutingTable(
+            proxies = listOf(p1, p2Dup, p3, p4),
+            uaMappings = mapOf("UA-1" to p1, "UA-3" to p3, "UA-4" to p4)
+        )
+
+        val firstPicks = (1..3).map { server.buildCandidateList(null).first().exitIp }
+        assertEquals(3, firstPicks.toSet().size)
+    }
+
+    @Test
+    fun localProxyServer_pinsPerSlotPortsAndAnalyticsBridgeScriptPresent() {
+        val server = com.example.network.LocalProxyServer()
+        try {
+            val ny = com.example.data.ProxyEntity(id = 10, host = "10.1.1.1", port = 8080, exitIp = "198.51.100.10")
+            val de = com.example.data.ProxyEntity(id = 11, host = "10.2.2.2", port = 8080, exitIp = "203.0.113.20")
+            val port1 = server.registerSlotProxy(1, ny)
+            val port2 = server.registerSlotProxy(2, de)
+            assertNotEquals(port1, port2)
+            assertEquals("198.51.100.10", server.getPinnedProxyForSlot(1)?.exitIp)
+            assertEquals("203.0.113.20", server.getPinnedProxyForSlot(2)?.exitIp)
+        } finally {
+            server.stop()
+        }
+
+        val fp = FingerprintGenerator.generate(cycleNumber = 1, profileIndex = 1)
+        val js = fp.buildInjectionScript(isolateStorage = true)
+        assertTrue(js.contains("__ppAnalyticsBridge"))
+        assertTrue(js.contains("sendBeacon"))
+    }
 }

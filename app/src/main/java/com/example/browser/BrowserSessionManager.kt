@@ -7,10 +7,12 @@ import android.os.Build
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
@@ -29,6 +31,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -40,8 +45,17 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.ByteArrayInputStream
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlin.random.Random
@@ -106,10 +120,18 @@ class BrowserSessionManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var masterJob: Job? = null
 
+    init {
+        FingerprintGenerator.init(appContext)
+    }
+
     private val activeWebViews = ConcurrentHashMap<Int, WebView>() // keyed by slot index (1..N)
     private val slotProfileIds = ConcurrentHashMap<Int, String>()
     private val activeSlotIps = ConcurrentHashMap<Int, String>()
     private val activeSlotProxyIds = ConcurrentHashMap<Int, Long>()
+    private val sessionUsedIps = ConcurrentHashMap.newKeySet<String>()
+    private val verifiedProxyIps = ConcurrentHashMap<Long, String>()
+    private val slotHttpClients = ConcurrentHashMap<Int, OkHttpClient>()
+    private val ioBridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val slotIpVerifiedUnique = ConcurrentHashMap<Int, Boolean>()
     private val ipAllocationMutex = Mutex()
     private var latestLiveProxies: List<ProxyEntity> = emptyList()
@@ -184,32 +206,45 @@ class BrowserSessionManager(
             rotationCounter.set(0)
             activeSlotIps.clear()
             activeSlotProxyIds.clear()
+            sessionUsedIps.clear()
+            verifiedProxyIps.clear()
 
             val explorerTargetCount = ((profileCount * 2) / 5).coerceAtLeast(1)
             val explorerSlots = (1..profileCount).shuffled().take(explorerTargetCount).toSet()
 
             addLog(
-                "Launching $profileCount independent browsers ($explorerTargetCount Article Explorers) " +
-                    "across ${cleanedUrls.size} link(s) • Source: ${trafficSource.label}" +
-                    if (customCookies.isNotEmpty()) " • ${customCookies.size} cookies active" else ""
+                "Launching $profileCount browsers ($explorerTargetCount Article Explorers) • " +
+                    "${FingerprintGenerator.userAgentPoolSize} UAs • 3x IP refresh check • Source: ${trafficSource.label}" +
+                    if (customCookies.isNotEmpty()) " • ${customCookies.size} cookies" else ""
             )
 
             if (liveProxies.isEmpty()) {
                 directSessionIp = ProxyChecker.checkDirectExitIp()
             }
 
-            val shuffledStartProxies = liveProxies.shuffled()
-            val initialProfiles = (1..profileCount).map { slotIdx ->
-                buildFreshProfile(
-                    slotIdx = slotIdx,
-                    generation = 1,
-                    isArticleExplorer = slotIdx in explorerSlots,
-                    cleanedUrls = cleanedUrls,
-                    assignedProxy = shuffledStartProxies.getOrNull((slotIdx - 1) % shuffledStartProxies.size.coerceAtLeast(1)),
-                    exitIp = if (liveProxies.isEmpty()) directSessionIp else null,
-                    cookieCount = customCookies.size,
-                    trafficSource = trafficSource
-                )
+            val initialProfiles = coroutineScope {
+                (1..profileCount).map { slotIdx ->
+                    async {
+                        if (slotIdx > 1 && liveProxies.isNotEmpty()) {
+                            delay((slotIdx - 1) * 140L)
+                        }
+                        val (assignedProxy, exitIp) = if (liveProxies.isNotEmpty()) {
+                            resolveUniqueProxyAndIp(slotIdx, liveProxies, previousIp = null, previousProxyId = null)
+                        } else {
+                            null to directSessionIp
+                        }
+                        buildFreshProfile(
+                            slotIdx = slotIdx,
+                            generation = 1,
+                            isArticleExplorer = slotIdx in explorerSlots,
+                            cleanedUrls = cleanedUrls,
+                            assignedProxy = assignedProxy,
+                            exitIp = exitIp,
+                            cookieCount = customCookies.size,
+                            trafficSource = trafficSource
+                        )
+                    }
+                }.awaitAll()
             }
 
             // Configure and await local proxy tunnel BEFORE launching any WebView
@@ -217,19 +252,23 @@ class BrowserSessionManager(
             val tunnelPort: Int? = if (usingTunnel) {
                 val port = withContext(Dispatchers.IO) {
                     val portNum = localProxyServer.start()
+                    val updatedPool = enrichProxiesWithVerifiedIps(liveProxies).shuffled()
                     val uaMap = initialProfiles.mapNotNull { p ->
                         p.assignedProxy?.let { p.fingerprint.userAgent to it }
                     }.toMap()
-                    localProxyServer.updateRoutingTable(liveProxies.shuffled(), uaMap)
+                    localProxyServer.updateRoutingTable(updatedPool, uaMap)
+                    initialProfiles.forEach { p ->
+                        configureSlotProxyClient(p.index, p.assignedProxy)
+                    }
                     portNum
                 }
                 applyWebViewProxyOverride("127.0.0.1:$port")
-                addLog("Proxy tunnel active on 127.0.0.1:$port (${liveProxies.size} random live proxies)")
+                addLog("Proxy tunnel active on 127.0.0.1:$port (${liveProxies.size} verified proxies)")
                 port
             } else {
                 clearWebViewProxyOverride()
                 addLog(
-                    "Running in Direct mode (IP: ${directSessionIp ?: "Local Network"})",
+                    "Running in Direct mode (no live proxies — add & check proxies for separate IPs)",
                     isWarning = true
                 )
                 null
@@ -258,10 +297,10 @@ class BrowserSessionManager(
                 )
             }
 
-            // Launch each slot as its own independent self-rotating worker
+            // Launch each slot as its own independent self-rotating worker with gentle memory stagger
             initialProfiles.forEachIndexed { idx, firstProfile ->
                 launch {
-                    if (idx > 0) delay(idx * 340L)
+                    if (idx > 0) delay(idx * 700L)
                     runIndependentSlotLoop(
                         slotIdx = firstProfile.index,
                         initialProfile = firstProfile,
@@ -278,8 +317,12 @@ class BrowserSessionManager(
         masterJob?.cancel()
         masterJob = null
         destroyAllWebViews()
+        slotHttpClients.values.forEach { client -> runCatching { client.connectionPool.evictAll() } }
+        slotHttpClients.clear()
         activeSlotIps.clear()
         activeSlotProxyIds.clear()
+        sessionUsedIps.clear()
+        verifiedProxyIps.clear()
         slotIpVerifiedUnique.clear()
         localProxyServer.stop()
         if (clearProxyAsync) {
@@ -316,10 +359,15 @@ class BrowserSessionManager(
                 previousIp = previousIp,
                 previousProxyId = previousProxyId
             )
+            val resolvedProxy = newProxy ?: current.assignedProxy
+            withContext(Dispatchers.IO) {
+                configureSlotProxyClient(slotIdx, resolvedProxy)
+            }
             updateProfile(slotIdx) {
                 it.copy(
-                    assignedProxy = newProxy ?: it.assignedProxy,
-                    currentExitIp = newIp ?: it.currentExitIp
+                    assignedProxy = resolvedProxy,
+                    currentExitIp = newIp ?: it.currentExitIp,
+                    phase = BrowserPhase.LOADING
                 )
             }
             refreshTunnelRoutingTable(liveProxies)
@@ -385,9 +433,14 @@ class BrowserSessionManager(
         assignedProxy: ProxyEntity?,
         exitIp: String?,
         cookieCount: Int = activeCustomCookies.size,
-        trafficSource: TrafficSource = activeTrafficSource
+        trafficSource: TrafficSource = activeTrafficSource,
+        excludeUserAgent: String? = null
     ): BrowserProfileState {
-        val fp = FingerprintGenerator.generate(cycleNumber = generation, profileIndex = slotIdx)
+        val fp = FingerprintGenerator.generate(
+            cycleNumber = generation,
+            profileIndex = slotIdx,
+            excludeUserAgent = excludeUserAgent
+        )
         val chosenUrl = cleanedUrls.random()
         val scrollTotal = Random.nextInt(120, 181) // 2 to 3 minutes
         return BrowserProfileState(
@@ -401,12 +454,19 @@ class BrowserSessionManager(
             currentExitIp = exitIp,
             customCookieCount = cookieCount,
             trafficSource = trafficSource,
-            phase = if (assignedProxy != null) BrowserPhase.CHANGING_IP else BrowserPhase.LOADING,
+            phase = BrowserPhase.LOADING,
             phaseRemainingSeconds = 10,
             totalScrollSeconds = scrollTotal,
             scrollElapsedSeconds = 0,
             currentUrl = chosenUrl
         )
+    }
+
+    private fun enrichProxiesWithVerifiedIps(liveProxies: List<ProxyEntity>): List<ProxyEntity> {
+        return liveProxies.map { p ->
+            val knownIp = verifiedProxyIps[p.id]
+            if (!knownIp.isNullOrBlank()) p.copy(exitIp = knownIp) else p
+        }
     }
 
     private suspend fun resolveUniqueProxyAndIp(
@@ -417,100 +477,151 @@ class BrowserSessionManager(
     ): Pair<ProxyEntity?, String?> {
         if (liveProxies.isEmpty()) return null to null
 
-        val (initialUsedIps, initialUsedProxyIds) = ipAllocationMutex.withLock {
-            activeSlotIps.filterKeys { it != slotIdx }.values.toSet() to
-                activeSlotProxyIds.filterKeys { it != slotIdx }.values.toSet()
-        }
+        var nonActiveFallback: Pair<ProxyEntity, String>? = null
+        var lastResortFallback: Pair<ProxyEntity, String>? = null
 
-        // Build truly randomized candidate order:
-        // 1) Completely unused proxy ID & exit IP (and not the slot's previous proxy/IP)
-        // 2) Different proxy ID from previous & unseen exit IP
-        // 3) Any other proxy ID != previousProxyId
-        // 4) Previous proxy fallback (when list size == 1 or everything else failed)
-        val tier1 = liveProxies.filter { p ->
-            val ip = p.exitIp
-            p.id != previousProxyId &&
-                !initialUsedProxyIds.contains(p.id) &&
-                (ip.isNullOrBlank() || (!initialUsedIps.contains(ip) && ip != previousIp))
-        }.shuffled()
-        val tier2 = liveProxies.filter { p ->
-            p !in tier1 &&
-                p.id != previousProxyId &&
-                (p.exitIp.isNullOrBlank() || (!initialUsedIps.contains(p.exitIp) && p.exitIp != previousIp))
-        }.shuffled()
-        val tier3 = liveProxies.filter { p ->
-            p !in tier1 && p !in tier2 && p.id != previousProxyId
-        }.shuffled()
-        val tier4 = liveProxies.filter { it.id == previousProxyId }
-        val candidateOrder = (tier1 + tier2 + tier3 + tier4).distinctBy { it.id }
+        // Refresh up to 3 times if a duplicate or already-used IP is detected so every browser gets a fresh IP
+        val maxRefreshRounds = 3
+        val checksPerRound = (liveProxies.size * 2).coerceIn(3, 10)
 
-        val maxAttempts = (liveProxies.size * 2).coerceIn(3, 12)
-        var fallbackPair: Pair<ProxyEntity, String>? = null
-
-        for (attempt in 0 until maxAttempts) {
+        for (round in 1..maxRefreshRounds) {
             if (masterJob?.isActive != true) break
-            val candidate = if (attempt < candidateOrder.size) {
-                candidateOrder[attempt]
-            } else {
-                candidateOrder.random()
-            }
-            val result = ProxyChecker.checkProxy(candidate)
-            val freshIp = result.exitIp
 
-            if (result.isLive && !freshIp.isNullOrBlank()) {
-                if (fallbackPair == null ||
-                    (fallbackPair.first.id == previousProxyId && candidate.id != previousProxyId)
-                ) {
-                    fallbackPair = candidate to freshIp
-                }
-
-                val claimed = ipAllocationMutex.withLock {
-                    val usedIpsNow = activeSlotIps.filterKeys { it != slotIdx }.values.toSet()
-                    val usedProxiesNow = activeSlotProxyIds.filterKeys { it != slotIdx }.values.toSet()
-                    val ipCollides = usedIpsNow.contains(freshIp)
-                    val sameAsPrevIp = previousIp != null && freshIp == previousIp
-                    val sameAsPrevProxy = liveProxies.size > 1 && previousProxyId != null && candidate.id == previousProxyId
-                    val proxyAlreadyHeldByOther = liveProxies.size > usedProxiesNow.size && usedProxiesNow.contains(candidate.id)
-                    if (!ipCollides && !sameAsPrevIp && !sameAsPrevProxy && !proxyAlreadyHeldByOther) {
-                        activeSlotIps[slotIdx] = freshIp
-                        activeSlotProxyIds[slotIdx] = candidate.id
-                        slotIpVerifiedUnique[slotIdx] = true
-                        true
-                    } else {
-                        false
-                    }
-                }
-                if (claimed) {
-                    return candidate to freshIp
-                }
-
-                addLog(
-                    "Browser #$slotIdx got duplicate IP ($freshIp) — picking random proxy...",
-                    isWarning = true
+            val (usedIpsSnapshot, usedProxiesSnapshot, recentIpsSnapshot) = ipAllocationMutex.withLock {
+                Triple(
+                    activeSlotIps.filterKeys { it != slotIdx }.values.toSet(),
+                    activeSlotProxyIds.filterKeys { it != slotIdx }.values.toSet(),
+                    sessionUsedIps.toSet()
                 )
             }
+
+            // Build randomized candidate list rotated by slotIdx & round so parallel slots hit distinct proxies
+            val tier1 = liveProxies.filter { p ->
+                val knownIp = verifiedProxyIps[p.id] ?: p.exitIp
+                p.id != previousProxyId &&
+                    !usedProxiesSnapshot.contains(p.id) &&
+                    (knownIp.isNullOrBlank() || (!usedIpsSnapshot.contains(knownIp) && !recentIpsSnapshot.contains(knownIp) && knownIp != previousIp))
+            }.shuffled()
+            val tier2 = liveProxies.filter { p ->
+                val knownIp = verifiedProxyIps[p.id] ?: p.exitIp
+                p !in tier1 &&
+                    p.id != previousProxyId &&
+                    (knownIp.isNullOrBlank() || (!usedIpsSnapshot.contains(knownIp) && knownIp != previousIp))
+            }.shuffled()
+            val tier3 = liveProxies.filter { p ->
+                p !in tier1 && p !in tier2 && p.id != previousProxyId
+            }.shuffled()
+            val tier4 = liveProxies.filter { it.id == previousProxyId }
+            val candidateOrder = (tier1 + tier2 + tier3 + tier4).distinctBy { it.id }
+            val offset = if (candidateOrder.isNotEmpty()) ((slotIdx - 1 + round - 1) % candidateOrder.size) else 0
+
+            var sawDuplicateInRound = false
+            for (step in 0 until checksPerRound) {
+                if (masterJob?.isActive != true) break
+                val candidate = if (step < candidateOrder.size) {
+                    candidateOrder[(step + offset) % candidateOrder.size]
+                } else {
+                    candidateOrder.random()
+                }
+                val result = ProxyChecker.checkProxy(candidate)
+                val freshIp = result.exitIp
+
+                if (result.isLive && !freshIp.isNullOrBlank()) {
+                    verifiedProxyIps[candidate.id] = freshIp
+                    val enrichedCandidate = candidate.copy(exitIp = freshIp)
+
+                    val status = ipAllocationMutex.withLock {
+                        val usedIpsNow = activeSlotIps.filterKeys { it != slotIdx }.values.toSet()
+                        val usedProxiesNow = activeSlotProxyIds.filterKeys { it != slotIdx }.values.toSet()
+                        val collidesActive = usedIpsNow.contains(freshIp)
+                        val sameAsPrevIp = previousIp != null && freshIp == previousIp
+                        val seenInSession = sessionUsedIps.contains(freshIp)
+                        val proxyHeldByOther = liveProxies.size > usedProxiesNow.size && usedProxiesNow.contains(candidate.id)
+
+                        when {
+                            !collidesActive && !sameAsPrevIp && !seenInSession && !proxyHeldByOther -> {
+                                activeSlotIps[slotIdx] = freshIp
+                                activeSlotProxyIds[slotIdx] = candidate.id
+                                sessionUsedIps.add(freshIp)
+                                slotIpVerifiedUnique[slotIdx] = true
+                                "CLAIMED"
+                            }
+                            !collidesActive && !sameAsPrevIp -> {
+                                if (nonActiveFallback == null) {
+                                    nonActiveFallback = enrichedCandidate to freshIp
+                                }
+                                "DUP_SESSION"
+                            }
+                            !collidesActive -> {
+                                if (nonActiveFallback == null) {
+                                    nonActiveFallback = enrichedCandidate to freshIp
+                                }
+                                "DUP_PREV"
+                            }
+                            else -> {
+                                if (lastResortFallback == null ||
+                                    (lastResortFallback?.first?.id == previousProxyId && candidate.id != previousProxyId)
+                                ) {
+                                    lastResortFallback = enrichedCandidate to freshIp
+                                }
+                                "DUP_ACTIVE"
+                            }
+                        }
+                    }
+
+                    if (status == "CLAIMED") {
+                        return enrichedCandidate to freshIp
+                    }
+                    sawDuplicateInRound = true
+                    addLog(
+                        "Browser #$slotIdx IP $freshIp already used — refreshing IP ($round/$maxRefreshRounds)...",
+                        isWarning = true
+                    )
+                }
+            }
+
+            if (sawDuplicateInRound && round < maxRefreshRounds) {
+                // Brief pause before next refresh round so rotating/backconnect gateways issue a fresh IP
+                delay(500L)
+            }
         }
 
-        // If every available proxy resolves to the same IP (e.g., 1 static IP), allow fallback without looping
-        if (fallbackPair != null) {
+        // If all unique unseen IPs in a small static pool were cycled, reuse an IP NOT currently active on any other slot
+        val nonActive = nonActiveFallback
+        if (nonActive != null) {
+            ipAllocationMutex.withLock {
+                val activeOnly = activeSlotIps.filterKeys { it != slotIdx }.values.toSet()
+                sessionUsedIps.retainAll(activeOnly)
+                activeSlotIps[slotIdx] = nonActive.second
+                activeSlotProxyIds[slotIdx] = nonActive.first.id
+                sessionUsedIps.add(nonActive.second)
+                slotIpVerifiedUnique[slotIdx] = true
+            }
+            addLog("Browser #$slotIdx refreshed unique active IP ${nonActive.second}")
+            return nonActive.first to nonActive.second
+        }
+
+        // Last resort: every single proxy across 3 refresh rounds returned an IP already active on another slot
+        val lastResort = lastResortFallback
+        if (lastResort != null) {
             val collides = ipAllocationMutex.withLock {
                 val usedNow = activeSlotIps.filterKeys { it != slotIdx }.values.toSet()
-                val isDup = usedNow.contains(fallbackPair.second)
-                activeSlotIps[slotIdx] = fallbackPair.second
-                activeSlotProxyIds[slotIdx] = fallbackPair.first.id
+                val isDup = usedNow.contains(lastResort.second)
+                activeSlotIps[slotIdx] = lastResort.second
+                activeSlotProxyIds[slotIdx] = lastResort.first.id
                 slotIpVerifiedUnique[slotIdx] = !isDup
                 isDup
             }
             addLog(
-                "Browser #$slotIdx using IP ${fallbackPair.second} (add more rotating/unique proxies for distinct IPs)",
+                "Browser #$slotIdx IP ${lastResort.second} shared after 3x refresh (add more distinct proxies)",
                 isWarning = collides
             )
-            return fallbackPair.first to fallbackPair.second
+            return lastResort.first to lastResort.second
         }
 
         slotIpVerifiedUnique[slotIdx] = false
         val randomProxy = (liveProxies.filter { it.id != previousProxyId }.randomOrNull() ?: liveProxies.random())
-        return randomProxy to randomProxy.exitIp
+        return randomProxy to (verifiedProxyIps[randomProxy.id] ?: randomProxy.exitIp)
     }
 
     private fun refreshTunnelRoutingTable(liveProxies: List<ProxyEntity>) {
@@ -519,7 +630,7 @@ class BrowserSessionManager(
         val uaMap = activeProfiles.mapNotNull { p ->
             p.assignedProxy?.let { p.fingerprint.userAgent to it }
         }.toMap()
-        localProxyServer.updateRoutingTable(liveProxies.shuffled(), uaMap)
+        localProxyServer.updateRoutingTable(enrichProxiesWithVerifiedIps(liveProxies).shuffled(), uaMap)
     }
 
     private suspend fun runIndependentSlotLoop(
@@ -531,46 +642,23 @@ class BrowserSessionManager(
     ) {
         var currentProfile = initialProfile
         var generation = 1
-        var previousIp: String? = null
-        var previousProxyId: Long? = null
+        var previousIp = currentProfile.currentExitIp
+        var previousProxyId = currentProfile.assignedProxy?.id
+        var previousUa: String? = currentProfile.fingerprint.userAgent
 
         while (scope.isActive && masterJob?.isActive == true) {
-            // 1. Verify and enforce a unique random proxy & exit IP before loading the target website
-            if (liveProxies.isNotEmpty()) {
-                updateProfile(slotIdx) { it.copy(phase = BrowserPhase.CHANGING_IP) }
-                val (uniqueProxy, uniqueIp) = resolveUniqueProxyAndIp(
-                    slotIdx = slotIdx,
-                    liveProxies = liveProxies,
-                    previousIp = previousIp,
-                    previousProxyId = previousProxyId
-                )
-                currentProfile = currentProfile.copy(
-                    assignedProxy = uniqueProxy ?: currentProfile.assignedProxy,
-                    currentExitIp = uniqueIp
-                )
-                previousIp = uniqueIp
-                previousProxyId = uniqueProxy?.id ?: currentProfile.assignedProxy?.id
-                _sessionState.update { state ->
-                    state.copy(
-                        profiles = state.profiles.map { p ->
-                            if (p.index == slotIdx) currentProfile else p
-                        }
-                    )
-                }
-                refreshTunnelRoutingTable(liveProxies)
-            }
-
-            if (!scope.isActive || masterJob?.isActive != true) break
-
             slotProfileIds[slotIdx] = currentProfile.id
             createAndLaunchWebView(currentProfile, currentProfile.currentUrl)
+            addLog(
+                "Browser #$slotIdx opened ${currentProfile.currentUrl} (${currentProfile.trafficSource.label}) • IP ${currentProfile.currentExitIp ?: "Direct"}"
+            )
 
-            // 2. Execute single browser lifecycle (10s wait -> optional random article + 30s wait -> 2-3m human scroll)
+            // Execute single browser lifecycle (10s wait -> optional random article + 30s wait -> 2-3m human scroll)
             runSingleProfileLifecycle(currentProfile)
 
             if (!scope.isActive || masterJob?.isActive != true) break
 
-            // 3. Immediately close ONLY this browser & launch a fresh randomized browser with a new random proxy/IP
+            // Immediately close ONLY this browser & auto-start a fresh randomized profile without waiting on other browsers
             generation++
             val totalDone = rotationCounter.incrementAndGet()
             updateProfile(slotIdx) { it.copy(phase = BrowserPhase.COMPLETED, phaseRemainingSeconds = 0) }
@@ -581,18 +669,28 @@ class BrowserSessionManager(
             delay(450L)
             if (!scope.isActive || masterJob?.isActive != true) break
 
-            val nextRandomProxy = liveProxies.filter { it.id != previousProxyId }.randomOrNull()
-                ?: liveProxies.randomOrNull()
+            val (nextProxy, nextIp) = if (liveProxies.isNotEmpty()) {
+                resolveUniqueProxyAndIp(slotIdx, liveProxies, previousIp, previousProxyId)
+            } else {
+                null to (directSessionIp ?: ProxyChecker.checkDirectExitIp().also { directSessionIp = it })
+            }
             val nextProfile = buildFreshProfile(
                 slotIdx = slotIdx,
                 generation = generation,
                 isArticleExplorer = isArticleExplorer,
                 cleanedUrls = cleanedUrls,
-                assignedProxy = nextRandomProxy,
-                exitIp = if (liveProxies.isEmpty()) directSessionIp else null,
+                assignedProxy = nextProxy,
+                exitIp = nextIp,
                 cookieCount = activeCustomCookies.size,
-                trafficSource = activeTrafficSource
+                trafficSource = activeTrafficSource,
+                excludeUserAgent = previousUa
             )
+            previousIp = nextProfile.currentExitIp
+            previousProxyId = nextProfile.assignedProxy?.id
+            previousUa = nextProfile.fingerprint.userAgent
+            withContext(Dispatchers.IO) {
+                configureSlotProxyClient(slotIdx, nextProfile.assignedProxy)
+            }
 
             _sessionState.update { state ->
                 state.copy(
@@ -602,6 +700,7 @@ class BrowserSessionManager(
                     }
                 )
             }
+            refreshTunnelRoutingTable(liveProxies)
             addLog("Browser #$slotIdx rotated -> Gen #$generation (${nextProfile.fingerprint.deviceId})")
             currentProfile = nextProfile
         }
@@ -836,7 +935,7 @@ class BrowserSessionManager(
             )
             visibility = View.VISIBLE
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false)
+                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
             }
 
             settings.apply {
@@ -852,7 +951,7 @@ class BrowserSessionManager(
                 setGeolocationEnabled(false)
                 offscreenPreRaster = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                cacheMode = WebSettings.LOAD_DEFAULT
+                cacheMode = WebSettings.LOAD_NO_CACHE
                 userAgentString = fp.userAgent
             }
 
@@ -865,6 +964,18 @@ class BrowserSessionManager(
                 runCatching {
                     WebViewCompat.addDocumentStartJavaScript(this, injectionJs, setOf("*"))
                 }
+            }
+            if (profile.assignedProxy != null) {
+                addJavascriptInterface(
+                    SlotAnalyticsBridge(
+                        slotIdx = slotIdx,
+                        profileId = profile.id,
+                        userAgent = fp.userAgent,
+                        language = fp.language,
+                        fallbackUrl = url
+                    ),
+                    "__ppAnalyticsBridge"
+                )
             }
 
             webChromeClient = object : WebChromeClient() {
@@ -880,6 +991,13 @@ class BrowserSessionManager(
             }
 
             webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    return interceptViaSlotProxy(slotIdx, profile, request)
+                }
+
                 override fun onPageStarted(view: WebView?, pageUrl: String?, favicon: Bitmap?) {
                     view?.evaluateJavascript(injectionJs, null)
                     if (!pageUrl.isNullOrBlank()) {
@@ -981,7 +1099,151 @@ class BrowserSessionManager(
         )
     }
 
+    private fun configureSlotProxyClient(slotIdx: Int, proxy: ProxyEntity?) {
+        slotHttpClients.remove(slotIdx)?.let { old ->
+            runCatching { old.connectionPool.evictAll() }
+        }
+        if (proxy == null) return
+        val slotPort = localProxyServer.registerSlotProxy(slotIdx, proxy)
+        val client = OkHttpClient.Builder()
+            .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", slotPort)))
+            .connectionPool(ConnectionPool(4, 20, TimeUnit.SECONDS))
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+        slotHttpClients[slotIdx] = client
+    }
+
+    private fun interceptViaSlotProxy(
+        slotIdx: Int,
+        profile: BrowserProfileState,
+        request: WebResourceRequest?
+    ): WebResourceResponse? {
+        val req = request ?: return null
+        if (profile.assignedProxy == null) return null
+        val uri = req.url ?: return null
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        val method = req.method.uppercase()
+        if (method != "GET" && method != "HEAD") return null
+        val client = slotHttpClients[slotIdx] ?: return null
+
+        return runCatching {
+            val builder = Request.Builder().url(uri.toString())
+            if (method == "HEAD") builder.head() else builder.get()
+
+            var hasUa = false
+            var hasLang = false
+            req.requestHeaders.forEach { (k, v) ->
+                val lower = k.lowercase()
+                if (lower == "accept-encoding" || lower == "host" || lower == "content-length" || lower == "connection") {
+                    return@forEach
+                }
+                if (lower == "user-agent") hasUa = true
+                if (lower == "accept-language") hasLang = true
+                builder.header(k, v)
+            }
+            val fp = profile.fingerprint
+            if (!hasUa) builder.header("User-Agent", fp.userAgent)
+            if (!hasLang) builder.header("Accept-Language", "${fp.language},${fp.language.substringBefore('-')};q=0.9")
+            val trafficRef = profile.trafficSource.referrerUrl
+            if (req.isForMainFrame && !trafficRef.isNullOrBlank() && req.requestHeaders.keys.none { it.equals("Referer", true) }) {
+                builder.header("Referer", trafficRef)
+            }
+
+            client.newCall(builder.build()).execute().use { resp ->
+                val finalUrl = resp.request.url
+                if (req.isForMainFrame && !finalUrl.host.equals(uri.host, ignoreCase = true)) {
+                    val escapedDest = finalUrl.toString().replace("'", "\\'")
+                    val html = "<!doctype html><html><head><script>location.replace('$escapedDest');</script></head><body></body></html>"
+                    return@use WebResourceResponse(
+                        "text/html",
+                        "UTF-8",
+                        200,
+                        "OK",
+                        mapOf("Cache-Control" to "no-store"),
+                        ByteArrayInputStream(html.toByteArray(Charsets.UTF_8))
+                    )
+                }
+
+                val defaultMime = if (req.isForMainFrame) "text/html" else "application/octet-stream"
+                val contentType = resp.header("Content-Type") ?: defaultMime
+                val mimeType = contentType.substringBefore(';').trim().ifBlank { defaultMime }
+                val charset = contentType.substringAfter("charset=", "").substringBefore(';').trim().ifBlank { null }
+
+                val respHeaders = LinkedHashMap<String, String>()
+                for (i in 0 until resp.headers.size) {
+                    val name = resp.headers.name(i)
+                    val lower = name.lowercase()
+                    if (lower == "content-encoding" || lower == "content-length" || lower == "transfer-encoding") {
+                        continue
+                    }
+                    respHeaders[name] = resp.headers.value(i)
+                }
+
+                val rawBody = if (method == "HEAD") {
+                    ByteArray(0)
+                } else {
+                    val body = resp.body
+                    val len = body?.contentLength() ?: -1L
+                    if (len > 5L * 1024L * 1024L) {
+                        return@use null
+                    }
+                    body?.bytes() ?: ByteArray(0)
+                }
+
+                val statusCode = resp.code.takeIf { it in 100..599 } ?: 200
+                val reason = resp.message.takeIf { it.isNotBlank() } ?: "OK"
+                WebResourceResponse(
+                    mimeType,
+                    charset,
+                    statusCode,
+                    reason,
+                    respHeaders,
+                    ByteArrayInputStream(rawBody)
+                )
+            }
+        }.getOrNull()
+    }
+
+    private inner class SlotAnalyticsBridge(
+        private val slotIdx: Int,
+        private val profileId: String,
+        private val userAgent: String,
+        private val language: String,
+        private val fallbackUrl: String
+    ) {
+        @JavascriptInterface
+        fun sendBeacon(targetUrl: String?, body: String?, contentType: String?) {
+            val cleanUrl = targetUrl?.trim().orEmpty()
+            if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) return
+            val client = slotHttpClients[slotIdx] ?: return
+            ioBridgeScope.launch {
+                runCatching {
+                    val mediaType = (contentType?.takeIf { it.isNotBlank() } ?: "text/plain;charset=UTF-8").toMediaTypeOrNull()
+                    val reqBody = (body ?: "").toRequestBody(mediaType)
+                    val builder = Request.Builder()
+                        .url(cleanUrl)
+                        .post(reqBody)
+                        .header("User-Agent", userAgent)
+                        .header("Accept-Language", "$language,${language.substringBefore('-')};q=0.9")
+                    val currentPage = _sessionState.value.profiles.firstOrNull { it.id == profileId }?.currentUrl ?: fallbackUrl
+                    if (currentPage.startsWith("http")) {
+                        builder.header("Referer", currentPage)
+                    }
+                    client.newCall(builder.build()).execute().close()
+                }
+            }
+        }
+    }
+
     private fun destroySlotWebView(slotIdx: Int) {
+        slotHttpClients.remove(slotIdx)?.let { old ->
+            runCatching { old.connectionPool.evictAll() }
+        }
         val webView = activeWebViews.remove(slotIdx) ?: return
         runCatching {
             webView.onPause()

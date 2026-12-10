@@ -40,6 +40,10 @@ class LocalProxyServer {
 
     private val userAgentToProxy = ConcurrentHashMap<String, ProxyEntity>()
     private val livePool = CopyOnWriteArrayList<ProxyEntity>()
+    private val distinctIpPool = CopyOnWriteArrayList<ProxyEntity>()
+    private val slotPinnedProxies = ConcurrentHashMap<Int, ProxyEntity>()
+    private val slotServers = ConcurrentHashMap<Int, ServerSocket>()
+    private val slotAcceptJobs = ConcurrentHashMap<Int, Job>()
     private val rrIndex = AtomicInteger(0)
     private val routedCounter = AtomicLong(0L)
 
@@ -57,6 +61,22 @@ class LocalProxyServer {
         livePool.addAll(proxies)
         userAgentToProxy.clear()
         userAgentToProxy.putAll(uaMappings)
+
+        // Build a deduplicated pool ordered by unique exit IP so consecutive requests spread across locations
+        val seenIps = HashSet<String>()
+        val deduped = mutableListOf<ProxyEntity>()
+        val duplicates = mutableListOf<ProxyEntity>()
+        val combined = (uaMappings.values + proxies).distinctBy { "${it.host}:${it.port}:${it.username}" }
+        for (p in combined) {
+            val ip = p.exitIp?.trim().orEmpty()
+            if (ip.isEmpty() || seenIps.add(ip)) {
+                deduped.add(p)
+            } else {
+                duplicates.add(p)
+            }
+        }
+        distinctIpPool.clear()
+        distinctIpPool.addAll(deduped.ifEmpty { duplicates })
     }
 
     fun start(): Int {
@@ -83,35 +103,80 @@ class LocalProxyServer {
         return boundPort
     }
 
+    fun registerSlotProxy(slotIdx: Int, proxy: ProxyEntity): Int {
+        slotPinnedProxies[slotIdx] = proxy
+        slotServers[slotIdx]?.let { existing ->
+            if (!existing.isClosed) return existing.localPort
+        }
+        val server = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
+        slotServers[slotIdx] = server
+        slotAcceptJobs[slotIdx]?.cancel()
+        slotAcceptJobs[slotIdx] = scope.launch {
+            while (isActive && !server.isClosed) {
+                try {
+                    val client = server.accept()
+                    launch { handleClient(client, pinnedSlotIdx = slotIdx) }
+                } catch (_: Throwable) {
+                    if (server.isClosed) break
+                }
+            }
+        }
+        return server.localPort
+    }
+
+    internal fun getPinnedProxyForSlot(slotIdx: Int): ProxyEntity? = slotPinnedProxies[slotIdx]
+
     fun stop() {
         acceptJob?.cancel()
         acceptJob = null
         runCatching { serverSocket?.close() }
         serverSocket = null
+        slotAcceptJobs.values.forEach { it.cancel() }
+        slotAcceptJobs.clear()
+        slotServers.values.forEach { srv -> runCatching { srv.close() } }
+        slotServers.clear()
+        slotPinnedProxies.clear()
         _port.value = null
         userAgentToProxy.clear()
         livePool.clear()
+        distinctIpPool.clear()
     }
 
-    private fun buildCandidateList(userAgent: String?): List<ProxyEntity> {
-        val pool = livePool.toList()
-        if (pool.isEmpty()) return emptyList()
+    internal fun buildCandidateList(userAgent: String?): List<ProxyEntity> {
+        val uniquePool = distinctIpPool.toList()
+        val fallbackPool = livePool.toList()
+        val activePool = if (uniquePool.isNotEmpty()) uniquePool else fallbackPool
+        if (activePool.isEmpty()) return emptyList()
 
         val ordered = mutableListOf<ProxyEntity>()
-        if (!userAgent.isNullOrBlank()) {
-            userAgentToProxy[userAgent]?.let { ordered.add(it) }
+        val matched = if (!userAgent.isNullOrBlank()) userAgentToProxy[userAgent] else null
+        if (matched != null) {
+            ordered.add(matched)
         }
-        val remaining = pool.filter { cand ->
-            ordered.none { it.id == cand.id && it.host == cand.host && it.port == cand.port }
-        }.shuffled(Random)
-        ordered.addAll(remaining)
-        return ordered.take(3)
+
+        // Strict atomic round-robin across unique exit-IP proxies so HTTPS CONNECT tunnels
+        // (which may omit custom WebView User-Agent headers) never pile onto a single proxy/location.
+        val size = activePool.size
+        val startIdx = Math.floorMod(rrIndex.getAndIncrement(), size)
+        for (offset in 0 until size) {
+            val cand = activePool[(startIdx + offset) % size]
+            if (ordered.none { it.host == cand.host && it.port == cand.port && it.username == cand.username }) {
+                ordered.add(cand)
+            }
+        }
+        for (cand in fallbackPool) {
+            if (ordered.size >= 5) break
+            if (ordered.none { it.host == cand.host && it.port == cand.port && it.username == cand.username }) {
+                ordered.add(cand)
+            }
+        }
+        return ordered.take(5)
     }
 
-    private suspend fun handleClient(clientSocket: Socket) {
+    private suspend fun handleClient(clientSocket: Socket, pinnedSlotIdx: Int? = null) {
         clientSocket.use { client ->
             try {
-                client.soTimeout = 60000
+                client.soTimeout = 45000
                 val clientIn = BufferedInputStream(client.getInputStream())
                 val clientOut = client.getOutputStream()
 
@@ -136,7 +201,12 @@ class LocalProxyServer {
                     }
                 }
 
-                val candidates = buildCandidateList(userAgent)
+                // Strictly pin slot traffic to ONLY that slot's assigned proxy/location (zero cross-city leakage)
+                val candidates = if (pinnedSlotIdx != null) {
+                    slotPinnedProxies[pinnedSlotIdx]?.let { listOf(it) } ?: buildCandidateList(userAgent)
+                } else {
+                    buildCandidateList(userAgent)
+                }
                 _requestsRouted.value = routedCounter.incrementAndGet()
 
                 if (method == "CONNECT") {
@@ -370,11 +440,13 @@ class LocalProxyServer {
         for (i in 1 until headerLines.size) {
             val line = headerLines[i]
             if (!line.startsWith("Proxy-Connection:", ignoreCase = true) &&
+                !line.startsWith("Connection:", ignoreCase = true) &&
                 !line.startsWith("Proxy-Authorization:", ignoreCase = true)
             ) {
                 sb.append(line).append("\r\n")
             }
         }
+        sb.append("Connection: close\r\n")
         if (upstreamWithProxyAuth != null &&
             (upstreamWithProxyAuth.username.isNotEmpty() || upstreamWithProxyAuth.password.isNotEmpty())
         ) {

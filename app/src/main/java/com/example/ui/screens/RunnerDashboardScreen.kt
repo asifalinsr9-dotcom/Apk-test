@@ -130,7 +130,9 @@ fun RunnerDashboardScreen(
         sessionState.profiles.count { it.phase == BrowserPhase.SCROLLING || it.phase == BrowserPhase.PAUSED }
     }
     val waitingCount = remember(sessionState.profiles) {
-        sessionState.profiles.count { it.phase == BrowserPhase.WAITING_10S }
+        sessionState.profiles.count {
+            it.phase == BrowserPhase.WAITING_10S || it.phase == BrowserPhase.ARTICLE_WAIT_30S
+        }
     }
 
     LazyColumn(

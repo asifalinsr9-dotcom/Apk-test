@@ -167,12 +167,13 @@ object ProxyChecker {
             innerTls.use { targetSocket ->
                 targetSocket.soTimeout = TIMEOUT_MS
                 targetSocket.startHandshake()
-                val req = "GET /?format=json HTTP/1.1\r\nHost: $CHECK_HOST\r\nConnection: close\r\n\r\n"
+                val req = "GET /?format=json HTTP/1.1\r\nHost: $CHECK_HOST\r\nUser-Agent: ProxyPulse-HealthCheck/1.0\r\nConnection: close\r\n\r\n"
                 targetSocket.outputStream.write(req.toByteArray(Charsets.US_ASCII))
                 targetSocket.outputStream.flush()
                 val responseText = targetSocket.inputStream.bufferedReader().readText()
                 val body = responseText.substringAfter("\r\n\r\n", responseText)
-                return parseIpFromJsonOrText(body) ?: "Verified"
+                return parseIpFromJsonOrText(body)
+                    ?: throw IllegalStateException("HTTPS proxy returned no exit IP")
             }
         }
     }
@@ -200,12 +201,13 @@ object ProxyChecker {
             tlsSocket.use { inner ->
                 inner.soTimeout = TIMEOUT_MS
                 inner.startHandshake()
-                val req = "GET /?format=json HTTP/1.1\r\nHost: $CHECK_HOST\r\nConnection: close\r\n\r\n"
+                val req = "GET /?format=json HTTP/1.1\r\nHost: $CHECK_HOST\r\nUser-Agent: ProxyPulse-HealthCheck/1.0\r\nConnection: close\r\n\r\n"
                 inner.outputStream.write(req.toByteArray(Charsets.US_ASCII))
                 inner.outputStream.flush()
                 val responseText = inner.inputStream.bufferedReader().readText()
                 val body = responseText.substringAfter("\r\n\r\n", responseText)
-                return parseIpFromJsonOrText(body) ?: "Verified"
+                return parseIpFromJsonOrText(body)
+                    ?: throw IllegalStateException("SOCKS5 proxy returned no exit IP")
             }
         }
     }
