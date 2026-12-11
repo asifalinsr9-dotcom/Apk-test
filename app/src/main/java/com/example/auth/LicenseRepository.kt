@@ -1,7 +1,6 @@
 package com.example.auth
 
 import android.content.Context
-import com.example.R
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.auth
@@ -25,7 +24,10 @@ class LicenseRepository(
 ) {
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
+            context.applicationContext.let { appCtx ->
+                val resId = appCtx.resources.getIdentifier("firestore_database_id", "string", appCtx.packageName)
+                if (resId != 0) appCtx.getString(resId) else "ai-studio-android-proxypul-f11642d1-b7ea-4eae-baf0-9fbfdabeafa0"
+            }
         )
     )
 
