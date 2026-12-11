@@ -3,10 +3,13 @@ package com.example.browser
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.os.Build
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
@@ -46,7 +49,12 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.ConnectionPool
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.Dispatcher
+import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -153,6 +161,10 @@ class BrowserSessionManager(
     private val _sessionState = MutableStateFlow(RunnerSessionState())
     val sessionState: StateFlow<RunnerSessionState> = _sessionState.asStateFlow()
 
+    private val _slotPreviews = MutableStateFlow<Map<Int, ImageBitmap>>(emptyMap())
+    val slotPreviews: StateFlow<Map<Int, ImageBitmap>> = _slotPreviews.asStateFlow()
+    private val lastPreviewCaptureMs = ConcurrentHashMap<Int, Long>()
+
     private val mainExecutor = Executor { runnable ->
         scope.launch(Dispatchers.Main.immediate) { runnable.run() }
     }
@@ -176,9 +188,12 @@ class BrowserSessionManager(
         inspectedSlotIndex = slotIndex
         inspectorHost = container
         val webView = activeWebViews[slotIndex] ?: return
-        webView.visibility = View.VISIBLE
-        webView.onResume()
-        reparentWebView(webView, container)
+        if (webView.parent !== container) {
+            webView.visibility = View.VISIBLE
+            webView.onResume()
+            webView.resumeTimers()
+            reparentWebView(webView, container)
+        }
     }
 
     fun detachInspectorHost(slotIndex: Int) {
@@ -188,8 +203,16 @@ class BrowserSessionManager(
         inspectorHost = null
         val webView = activeWebViews[slotIndex] ?: return
         val bg = backgroundHost ?: return
-        webView.visibility = View.VISIBLE
-        reparentWebView(webView, bg)
+        if (webView.parent !== bg) {
+            webView.visibility = View.VISIBLE
+            reparentWebView(webView, bg)
+        }
+    }
+
+    fun reloadSlot(slotIndex: Int) {
+        val webView = activeWebViews[slotIndex] ?: return
+        updateProfile(slotIndex) { it.copy(lastError = null, loadProgress = 5) }
+        webView.reload()
     }
 
     fun startAutomation(
@@ -388,6 +411,8 @@ class BrowserSessionManager(
             }
         }
         inspectedSlotIndex = null
+        lastPreviewCaptureMs.clear()
+        _slotPreviews.value = emptyMap()
         _sessionState.update {
             it.copy(
                 isRunning = false,
@@ -877,6 +902,9 @@ class BrowserSessionManager(
             updateProfileById(profileId) {
                 it.copy(phase = BrowserPhase.WAITING_10S, phaseRemainingSeconds = sec)
             }
+            if (sec % 2 == 0) {
+                captureSlotPreview(slotIdx)
+            }
             delay(1000L)
         }
 
@@ -967,6 +995,7 @@ class BrowserSessionManager(
                 }
 
                 performSmoothHumanScroll(slotIdx, delta)
+                captureSlotPreview(slotIdx)
 
                 val stepDelay = Random.nextLong(650L, 1450L)
                 delay(stepDelay)
@@ -1096,7 +1125,7 @@ class BrowserSessionManager(
             )
             visibility = View.VISIBLE
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
             }
 
             settings.apply {
@@ -1151,6 +1180,9 @@ class BrowserSessionManager(
             webChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     updateProfileById(profile.id) { it.copy(loadProgress = newProgress) }
+                    if (newProgress >= 40) {
+                        captureSlotPreview(slotIdx)
+                    }
                 }
 
                 override fun onReceivedTitle(view: WebView?, title: String?) {
@@ -1170,6 +1202,7 @@ class BrowserSessionManager(
 
                 override fun onPageStarted(view: WebView?, pageUrl: String?, favicon: Bitmap?) {
                     view?.evaluateJavascript(injectionJs, null)
+                    lastPreviewCaptureMs.remove(slotIdx)
                     if (!pageUrl.isNullOrBlank()) {
                         updateProfileById(profile.id) { it.copy(currentUrl = pageUrl, lastError = null) }
                     }
@@ -1186,6 +1219,10 @@ class BrowserSessionManager(
                             )
                         }
                     }
+                    scope.launch {
+                        delay(280L)
+                        captureSlotPreview(slotIdx, force = true)
+                    }
                 }
 
                 override fun onReceivedError(
@@ -1196,6 +1233,21 @@ class BrowserSessionManager(
                     if (request?.isForMainFrame == true) {
                         updateProfileById(profile.id) {
                             it.copy(lastError = error?.description?.toString() ?: "Network error")
+                        }
+                    }
+                }
+
+                override fun onReceivedHttpError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    errorResponse: WebResourceResponse?
+                ) {
+                    if (request?.isForMainFrame == true) {
+                        val code = errorResponse?.statusCode ?: return
+                        if (code == 407 || code >= 500) {
+                            updateProfileById(profile.id) {
+                                it.copy(lastError = "HTTP $code ${errorResponse.reasonPhrase ?: ""}".trim())
+                            }
                         }
                     }
                 }
@@ -1213,6 +1265,8 @@ class BrowserSessionManager(
         activeWebViews[slotIdx] = webView
         val targetHost = if (isInspected) inspectorHost else backgroundHost
         targetHost?.let { reparentWebView(webView, it) }
+        webView.onResume()
+        webView.resumeTimers()
         val ref = profile.trafficSource.referrerUrl
         if (!ref.isNullOrBlank()) {
             webView.loadUrl(url, mapOf("Referer" to ref))
@@ -1259,6 +1313,7 @@ class BrowserSessionManager(
     }
 
     private fun reparentWebView(webView: WebView, newParent: FrameLayout) {
+        if (webView.parent === newParent) return
         (webView.parent as? ViewGroup)?.removeView(webView)
         newParent.addView(
             webView,
@@ -1271,16 +1326,54 @@ class BrowserSessionManager(
 
     private fun configureSlotProxyClient(slotIdx: Int, proxy: ProxyEntity?) {
         slotHttpClients.remove(slotIdx)?.let { old ->
+            runCatching { old.dispatcher.executorService.shutdown() }
             runCatching { old.connectionPool.evictAll() }
         }
         if (proxy == null) return
         val slotPort = localProxyServer.registerSlotProxy(slotIdx, proxy)
+        val slotCookies = ConcurrentHashMap<String, MutableList<Cookie>>()
+        val perSlotCookieJar = object : CookieJar {
+            override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+                if (cookies.isEmpty()) return
+                val hostKey = url.host.lowercase()
+                val current = slotCookies.getOrPut(hostKey) { mutableListOf() }
+                synchronized(current) {
+                    cookies.forEach { incoming ->
+                        current.removeAll { it.name == incoming.name && it.domain == incoming.domain && it.path == incoming.path }
+                        if (incoming.expiresAt > System.currentTimeMillis()) {
+                            current.add(incoming)
+                        }
+                    }
+                }
+            }
+
+            override fun loadForRequest(url: HttpUrl): List<Cookie> {
+                val now = System.currentTimeMillis()
+                val matches = mutableListOf<Cookie>()
+                slotCookies.values.forEach { bucket ->
+                    synchronized(bucket) {
+                        bucket.removeAll { it.expiresAt <= now }
+                        bucket.forEach { c ->
+                            if (c.matches(url)) matches.add(c)
+                        }
+                    }
+                }
+                return matches
+            }
+        }
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 128
+            maxRequestsPerHost = 16
+        }
         val client = OkHttpClient.Builder()
             .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", slotPort)))
-            .connectionPool(ConnectionPool(4, 20, TimeUnit.SECONDS))
-            .connectTimeout(12, TimeUnit.SECONDS)
+            .dispatcher(dispatcher)
+            .cookieJar(perSlotCookieJar)
+            .connectionPool(ConnectionPool(16, 45, TimeUnit.SECONDS))
+            .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(12, TimeUnit.SECONDS)
+            .callTimeout(22, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -1344,8 +1437,13 @@ class BrowserSessionManager(
                 }
 
                 val finalUrl = resp.request.url
-                if (req.isForMainFrame && !finalUrl.host.equals(uri.host, ignoreCase = true)) {
-                    val escapedDest = finalUrl.toString().replace("'", "\\'")
+                if (req.isForMainFrame &&
+                    (!finalUrl.host.equals(uri.host, ignoreCase = true) ||
+                        !finalUrl.scheme.equals(uri.scheme, ignoreCase = true))
+                ) {
+                    val escapedDest = finalUrl.toString()
+                        .replace("\\", "\\\\")
+                        .replace("'", "\\'")
                     val html = "<!doctype html><html><head><script>location.replace('$escapedDest');</script></head><body></body></html>"
                     return@use WebResourceResponse(
                         "text/html",
@@ -1377,7 +1475,11 @@ class BrowserSessionManager(
                 }
                 val contentType = resp.header("Content-Type") ?: guessedMime
                 val mimeType = contentType.substringBefore(';').trim().ifBlank { guessedMime }
-                val charset = contentType.substringAfter("charset=", "").substringBefore(';').trim().ifBlank { null }
+                val charset = contentType.substringAfter("charset=", "")
+                    .substringBefore(';')
+                    .trim()
+                    .trim('"', '\'')
+                    .ifBlank { null }
 
                 val respHeaders = LinkedHashMap<String, String>()
                 for (i in 0 until resp.headers.size) {
@@ -1449,7 +1551,34 @@ class BrowserSessionManager(
         }
     }
 
+    private fun captureSlotPreview(slotIdx: Int, force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        val last = lastPreviewCaptureMs[slotIdx] ?: 0L
+        if (!force && now - last < 1800L) return
+        val webView = activeWebViews[slotIdx] ?: return
+        if (!webView.isAttachedToWindow || webView.width <= 0 || webView.height <= 0) return
+        lastPreviewCaptureMs[slotIdx] = now
+        runCatching {
+            val thumbW = 300
+            val thumbH = ((thumbW.toFloat() / webView.width.toFloat()) * webView.height.toFloat())
+                .toInt()
+                .coerceIn(150, 380)
+            val bmp = Bitmap.createBitmap(thumbW, thumbH, Bitmap.Config.RGB_565)
+            val canvas = Canvas(bmp)
+            canvas.drawColor(android.graphics.Color.WHITE)
+            val scaleX = thumbW.toFloat() / webView.width.toFloat()
+            val scaleY = thumbH.toFloat() / webView.height.toFloat()
+            canvas.scale(scaleX, scaleY)
+            canvas.translate(-webView.scrollX.toFloat(), -webView.scrollY.toFloat())
+            webView.draw(canvas)
+            val imageBitmap = bmp.asImageBitmap()
+            _slotPreviews.update { current -> current + (slotIdx to imageBitmap) }
+        }
+    }
+
     private fun destroySlotWebView(slotIdx: Int) {
+        lastPreviewCaptureMs.remove(slotIdx)
+        _slotPreviews.update { it - slotIdx }
         slotHttpClients.remove(slotIdx)?.let { old ->
             runCatching { old.connectionPool.evictAll() }
         }
@@ -1484,12 +1613,14 @@ class BrowserSessionManager(
     private suspend fun applyWebViewProxyOverride(proxyHostPort: String) {
         runCatching {
             if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return
-            suspendCancellableCoroutine { cont ->
-                val proxyConfig = ProxyConfig.Builder()
-                    .addProxyRule(proxyHostPort)
-                    .build()
-                ProxyController.getInstance().setProxyOverride(proxyConfig, mainExecutor) {
-                    if (cont.isActive) cont.resume(Unit)
+            withTimeoutOrNull(3000L) {
+                suspendCancellableCoroutine { cont ->
+                    val proxyConfig = ProxyConfig.Builder()
+                        .addProxyRule(proxyHostPort)
+                        .build()
+                    ProxyController.getInstance().setProxyOverride(proxyConfig, mainExecutor) {
+                        if (cont.isActive) cont.resume(Unit)
+                    }
                 }
             }
         }
@@ -1498,9 +1629,11 @@ class BrowserSessionManager(
     private suspend fun clearWebViewProxyOverride() {
         runCatching {
             if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return
-            suspendCancellableCoroutine { cont ->
-                ProxyController.getInstance().clearProxyOverride(mainExecutor) {
-                    if (cont.isActive) cont.resume(Unit)
+            withTimeoutOrNull(3000L) {
+                suspendCancellableCoroutine { cont ->
+                    ProxyController.getInstance().clearProxyOverride(mainExecutor) {
+                        if (cont.isActive) cont.resume(Unit)
+                    }
                 }
             }
         }

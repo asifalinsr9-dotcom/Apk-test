@@ -24,13 +24,12 @@ import javax.net.ssl.SSLSocketFactory
 object ProxyChecker {
     private const val CHECK_HOST = "api.ipify.org"
     private const val CHECK_PORT = 443
-    private const val TIMEOUT_MS = 8000
+    private const val TIMEOUT_MS = 6000
 
     private val CHECK_URLS = listOf(
         "https://www.cloudflare.com/cdn-cgi/trace",
         "https://$CHECK_HOST/?format=json",
-        "https://ipinfo.io/ip",
-        "https://1.1.1.1/cdn-cgi/trace"
+        "https://ipinfo.io/ip"
     )
 
     suspend fun checkProxy(proxy: ProxyEntity): ProxyCheckResult = withContext(Dispatchers.IO) {
@@ -119,6 +118,9 @@ object ProxyChecker {
                         .header("Connection", "close")
                         .build()
                     client.newCall(request).execute().use { response ->
+                        if (response.code == 407) {
+                            throw IllegalStateException("Proxy Auth Failed (HTTP 407)")
+                        }
                         if (!response.isSuccessful) {
                             throw IllegalStateException("HTTP ${response.code}")
                         }
@@ -128,6 +130,12 @@ object ProxyChecker {
                     }
                 } catch (t: Throwable) {
                     lastError = t
+                    if (t is java.net.ConnectException ||
+                        t is java.net.UnknownHostException ||
+                        t.message?.contains("407") == true
+                    ) {
+                        break
+                    }
                 }
             }
             throw (lastError ?: IllegalStateException("Unable to detect exit IP"))

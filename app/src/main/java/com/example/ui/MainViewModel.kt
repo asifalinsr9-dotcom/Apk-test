@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.app.Application
 import android.widget.FrameLayout
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.browser.BrowserSessionManager
@@ -49,6 +50,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), RunnerSettings())
 
     val sessionState: StateFlow<RunnerSessionState> = browserManager.sessionState
+
+    val slotPreviews: StateFlow<Map<Int, ImageBitmap>> = browserManager.slotPreviews
 
     val requestsRouted: StateFlow<Long> = localProxyServer.requestsRouted
 
@@ -412,6 +415,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshBrowserIp(slotIndex: Int) {
         browserManager.refreshBrowserWithNewIp(slotIndex)
+    }
+
+    fun reloadBrowser(slotIndex: Int) {
+        browserManager.reloadSlot(slotIndex)
     }
 
     override fun onCleared() {

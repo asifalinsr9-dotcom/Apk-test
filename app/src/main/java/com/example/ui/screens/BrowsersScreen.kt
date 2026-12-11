@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -46,6 +47,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -56,7 +58,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -82,6 +87,7 @@ import com.example.ui.theme.VioletNode
 @Composable
 fun BrowsersScreen(
     sessionState: RunnerSessionState,
+    slotPreviews: Map<Int, ImageBitmap> = emptyMap(),
     rawSavedCookies: String,
     onInspectProfile: (Int) -> Unit,
     onRefreshIp: (Int) -> Unit,
@@ -211,6 +217,7 @@ fun BrowsersScreen(
                 items(sessionState.profiles, key = { it.index }) { profile ->
                     BrowserProfileCard(
                         profile = profile,
+                        previewBitmap = slotPreviews[profile.index],
                         onOpenLive = { onInspectProfile(profile.index) },
                         onRefreshIp = { onRefreshIp(profile.index) }
                     )
@@ -238,6 +245,7 @@ fun BrowsersScreen(
 @Composable
 private fun BrowserProfileCard(
     profile: BrowserProfileState,
+    previewBitmap: ImageBitmap?,
     onOpenLive: () -> Unit,
     onRefreshIp: () -> Unit
 ) {
@@ -479,6 +487,111 @@ private fun BrowserProfileCard(
                     )
                 }
             }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Mini Live Preview Frame showing clearly whether the browser page has loaded
+            val hasError = !profile.lastError.isNullOrBlank() || profile.phase == BrowserPhase.ERROR
+            val isLoaded = !hasError && profile.loadProgress >= 100
+            val frameBorderColor = when {
+                hasError -> CoralDead.copy(alpha = 0.7f)
+                isLoaded -> EmeraldLive.copy(alpha = 0.65f)
+                else -> AmberPulse.copy(alpha = 0.55f)
+            }
+            val frameBadgeColor = when {
+                hasError -> CoralDead
+                isLoaded -> EmeraldLive
+                else -> AmberPulse
+            }
+            val frameStatusText = when {
+                hasError -> "Not Loaded: ${profile.lastError ?: "Load Error"}"
+                isLoaded -> "Loaded (${profile.loadProgress}%) • ${profile.pageTitle.ifBlank { "Page Ready" }}"
+                else -> "Loading ${profile.loadProgress}%..."
+            }
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(114.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { onOpenLive() }
+                    .testTag("browser_preview_frame_${profile.index}"),
+                color = Color(0xFF0A0E17),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, frameBorderColor)
+            ) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    if (previewBitmap != null) {
+                        Image(
+                            bitmap = previewBitmap,
+                            contentDescription = "Browser #${profile.index} live page preview",
+                            contentScale = ContentScale.Crop,
+                            alignment = Alignment.TopCenter,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 16.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = when {
+                                    hasError -> "Page failed to load"
+                                    profile.loadProgress > 0 -> "Loading page (${profile.loadProgress}%)..."
+                                    else -> "Connecting to page..."
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = frameBadgeColor,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = profile.currentUrl.ifBlank { "Initializing WebView" },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color(0x000A0E17), Color(0xE60A0E17))
+                                )
+                            )
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = frameStatusText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = frameBadgeColor,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Preview",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ElectricCyan
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -511,6 +624,7 @@ fun LiveBrowserInspectorOverlay(
     onAttachHost: (Int, FrameLayout) -> Unit,
     onDetachHost: () -> Unit,
     onRefreshIp: (Int) -> Unit,
+    onReloadPage: (Int) -> Unit,
     onInjectSlotCookies: (Int, String) -> Unit,
     onReadSlotCookies: suspend (Int) -> String,
     onClose: () -> Unit
@@ -657,6 +771,32 @@ fun LiveBrowserInspectorOverlay(
                         color = ElectricCyan
                     )
                 }
+                if (!profile.lastError.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(AmberContainer.copy(alpha = 0.7f))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Page notice: ${profile.lastError}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AmberPulse,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        TextButton(
+                            onClick = { onReloadPage(profile.index) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                        ) {
+                            Text("Reload", style = MaterialTheme.typography.labelSmall, color = ElectricCyan)
+                        }
+                    }
+                }
             }
         }
 
@@ -673,7 +813,9 @@ fun LiveBrowserInspectorOverlay(
                     }
                 },
                 update = { container ->
-                    onAttachHost(profile.index, container)
+                    if (container.childCount == 0) {
+                        onAttachHost(profile.index, container)
+                    }
                 },
                 modifier = Modifier.fillMaxSize()
             )

@@ -304,4 +304,43 @@ class ProxyAndFingerprintTest {
             )
         )
     }
+
+    @Test
+    fun localProxyServer_connectTunnelAndPlainHttpRelay_completesImmediatelyWithoutHang() {
+        val targetServer = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+        val proxyServer = com.example.network.LocalProxyServer()
+        try {
+            val targetPort = targetServer.localPort
+            val serverThread = Thread {
+                targetServer.accept().use { s ->
+                    val reader = java.io.BufferedReader(java.io.InputStreamReader(s.getInputStream()))
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val body = "HELLO_OK"
+                    val resp = "HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                    s.getOutputStream().write(resp.toByteArray(Charsets.US_ASCII))
+                    s.getOutputStream().flush()
+                }
+            }.apply { isDaemon = true; start() }
+
+            val localPort = proxyServer.start()
+            val startMs = System.currentTimeMillis()
+            java.net.Socket("127.0.0.1", localPort).use { client ->
+                client.soTimeout = 3000
+                val req = "GET http://127.0.0.1:$targetPort/ping HTTP/1.1\r\nHost: 127.0.0.1:$targetPort\r\n\r\n"
+                client.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
+                client.getOutputStream().flush()
+                val text = client.getInputStream().bufferedReader().readText()
+                assertTrue(text.contains("HELLO_OK"))
+            }
+            val elapsedMs = System.currentTimeMillis() - startMs
+            assertTrue("Expected fast relay < 3000ms, took ${elapsedMs}ms", elapsedMs < 3000L)
+            serverThread.join(1000L)
+        } finally {
+            proxyServer.stop()
+            runCatching { targetServer.close() }
+        }
+    }
 }

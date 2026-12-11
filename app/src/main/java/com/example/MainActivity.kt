@@ -82,6 +82,7 @@ fun ProxyPulseApp(
     val proxies by viewModel.proxies.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val sessionState by viewModel.sessionState.collectAsStateWithLifecycle()
+    val slotPreviews by viewModel.slotPreviews.collectAsStateWithLifecycle()
     val requestsRouted by viewModel.requestsRouted.collectAsStateWithLifecycle()
     val isCheckingAll by viewModel.isCheckingAll.collectAsStateWithLifecycle()
     val inspectedSlotIndex by viewModel.inspectedSlotIndex.collectAsStateWithLifecycle()
@@ -260,6 +261,7 @@ fun ProxyPulseApp(
 
                     AppTab.BROWSERS -> BrowsersScreen(
                         sessionState = sessionState,
+                        slotPreviews = slotPreviews,
                         rawSavedCookies = settings.rawCookies,
                         onInspectProfile = viewModel::openInspector,
                         onRefreshIp = viewModel::refreshBrowserIp,
@@ -277,6 +279,7 @@ fun ProxyPulseApp(
                 onAttachHost = viewModel::attachInspectorHost,
                 onDetachHost = viewModel::closeInspector,
                 onRefreshIp = viewModel::refreshBrowserIp,
+                onReloadPage = viewModel::reloadBrowser,
                 onInjectSlotCookies = viewModel::injectCookiesToSlot,
                 onReadSlotCookies = viewModel::readSlotCookies,
                 onClose = viewModel::closeInspector

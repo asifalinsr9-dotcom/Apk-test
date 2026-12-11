@@ -7,6 +7,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -14,6 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
@@ -23,6 +25,7 @@ import java.net.Socket
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLSocket
@@ -34,7 +37,8 @@ import kotlin.random.Random
  * to upstream HTTP, HTTPS (TLS), and SOCKS5 proxies with automatic failover across live proxies.
  */
 class LocalProxyServer {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val relayDispatcher = Executors.newCachedThreadPool().asCoroutineDispatcher()
+    private val scope = CoroutineScope(SupervisorJob() + relayDispatcher)
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
 
@@ -223,9 +227,9 @@ class LocalProxyServer {
                 _requestsRouted.value = routedCounter.incrementAndGet()
 
                 if (method == "CONNECT") {
-                    handleConnect(target, clientIn, clientOut, candidates)
+                    handleConnect(target, client, clientIn, clientOut, candidates)
                 } else {
-                    handlePlainHttp(method, target, lines, clientIn, clientOut, candidates)
+                    handlePlainHttp(method, target, lines, client, clientIn, clientOut, candidates)
                 }
             } catch (_: Throwable) {
                 // Socket closed or upstream unreachable
@@ -235,6 +239,7 @@ class LocalProxyServer {
 
     private suspend fun handleConnect(
         target: String,
+        clientSocket: Socket,
         clientIn: InputStream,
         clientOut: OutputStream,
         candidates: List<ProxyEntity>
@@ -246,8 +251,8 @@ class LocalProxyServer {
         var remoteSocket: Socket? = null
         if (candidates.isEmpty()) {
             remoteSocket = Socket().apply {
-                connect(InetSocketAddress(destHost, destPort), 15000)
-                soTimeout = 60000
+                connect(InetSocketAddress(destHost, destPort), 12000)
+                soTimeout = 35000
             }
         } else {
             for (candidate in candidates) {
@@ -264,7 +269,7 @@ class LocalProxyServer {
         remote.use { tunnel ->
             clientOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII))
             clientOut.flush()
-            relayBidirectional(clientIn, clientOut, tunnel.getInputStream(), tunnel.getOutputStream(), tunnel)
+            relayBidirectional(clientSocket, clientIn, clientOut, tunnel.getInputStream(), tunnel.getOutputStream(), tunnel)
         }
     }
 
@@ -346,7 +351,7 @@ class LocalProxyServer {
         remoteOut.write(req.toByteArray(Charsets.US_ASCII))
         remoteOut.flush()
 
-        val header = ProxyChecker.readHttpHeaderBlock(BufferedInputStream(remoteIn))
+        val header = readRawHttpHeaderBlock(remoteIn)
         val statusLine = header.lineSequence().firstOrNull().orEmpty()
         val code = statusLine.split(' ').getOrNull(1)?.toIntOrNull()
         if (code !in 200..299) {
@@ -354,10 +359,31 @@ class LocalProxyServer {
         }
     }
 
+    private fun readRawHttpHeaderBlock(input: InputStream): String {
+        val baos = ByteArrayOutputStream()
+        var prev1 = -1
+        var prev2 = -1
+        var prev3 = -1
+        while (true) {
+            val b = input.read()
+            if (b == -1) break
+            baos.write(b)
+            if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) {
+                break
+            }
+            if (baos.size() > 32768) break
+            prev3 = prev2
+            prev2 = prev1
+            prev1 = b
+        }
+        return baos.toString(Charsets.ISO_8859_1.name())
+    }
+
     private suspend fun handlePlainHttp(
         method: String,
         target: String,
         headerLines: List<String>,
+        clientSocket: Socket,
         clientIn: InputStream,
         clientOut: OutputStream,
         candidates: List<ProxyEntity>
@@ -373,15 +399,22 @@ class LocalProxyServer {
             append(uri?.rawPath?.takeIf { it.isNotEmpty() } ?: "/")
             uri?.rawQuery?.let { append("?$it") }
         }
+        val absoluteHttpTarget = if (target.startsWith("http://", ignoreCase = true) ||
+            target.startsWith("https://", ignoreCase = true)
+        ) {
+            target
+        } else {
+            "http://$destHost${if (destPort != 80) ":$destPort" else ""}$pathAndQuery"
+        }
 
         if (candidates.isEmpty()) {
             Socket().use { remote ->
                 remote.connect(InetSocketAddress(destHost, destPort), 12000)
-                remote.soTimeout = 60000
+                remote.soTimeout = 35000
                 val rewritten = buildRewrittenRequest(method, pathAndQuery, headerLines, null)
                 remote.getOutputStream().write(rewritten)
                 remote.getOutputStream().flush()
-                relayBidirectional(clientIn, clientOut, remote.getInputStream(), remote.getOutputStream(), remote)
+                relayBidirectional(clientSocket, clientIn, clientOut, remote.getInputStream(), remote.getOutputStream(), remote)
             }
             return
         }
@@ -392,7 +425,7 @@ class LocalProxyServer {
                     ProxyProtocol.SOCKS5 -> {
                         Socket().use { remote ->
                             remote.connect(InetSocketAddress(upstream.host, upstream.port), 12000)
-                            remote.soTimeout = 60000
+                            remote.soTimeout = 35000
                             ProxyChecker.performSocks5Handshake(
                                 input = remote.getInputStream(),
                                 out = remote.getOutputStream(),
@@ -404,34 +437,34 @@ class LocalProxyServer {
                             val rewritten = buildRewrittenRequest(method, pathAndQuery, headerLines, null)
                             remote.getOutputStream().write(rewritten)
                             remote.getOutputStream().flush()
-                            relayBidirectional(clientIn, clientOut, remote.getInputStream(), remote.getOutputStream(), remote)
+                            relayBidirectional(clientSocket, clientIn, clientOut, remote.getInputStream(), remote.getOutputStream(), remote)
                         }
                         return
                     }
                     ProxyProtocol.HTTP -> {
                         Socket().use { remote ->
                             remote.connect(InetSocketAddress(upstream.host, upstream.port), 12000)
-                            remote.soTimeout = 60000
-                            val rewritten = buildRewrittenRequest(method, target, headerLines, upstream)
+                            remote.soTimeout = 35000
+                            val rewritten = buildRewrittenRequest(method, absoluteHttpTarget, headerLines, upstream)
                             remote.getOutputStream().write(rewritten)
                             remote.getOutputStream().flush()
-                            relayBidirectional(clientIn, clientOut, remote.getInputStream(), remote.getOutputStream(), remote)
+                            relayBidirectional(clientSocket, clientIn, clientOut, remote.getInputStream(), remote.getOutputStream(), remote)
                         }
                         return
                     }
                     ProxyProtocol.HTTPS -> {
                         val tcp = Socket()
                         tcp.connect(InetSocketAddress(upstream.host, upstream.port), 12000)
-                        tcp.soTimeout = 60000
+                        tcp.soTimeout = 35000
                         val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
                         val tls = sslFactory.createSocket(tcp, upstream.host, upstream.port, true) as SSLSocket
                         tls.use { remote ->
-                            remote.soTimeout = 60000
+                            remote.soTimeout = 35000
                             remote.startHandshake()
-                            val rewritten = buildRewrittenRequest(method, target, headerLines, upstream)
+                            val rewritten = buildRewrittenRequest(method, absoluteHttpTarget, headerLines, upstream)
                             remote.outputStream.write(rewritten)
                             remote.outputStream.flush()
-                            relayBidirectional(clientIn, clientOut, remote.inputStream, remote.outputStream, remote)
+                            relayBidirectional(clientSocket, clientIn, clientOut, remote.inputStream, remote.outputStream, remote)
                         }
                         return
                     }
@@ -474,18 +507,28 @@ class LocalProxyServer {
     }
 
     private suspend fun relayBidirectional(
+        clientSocket: Socket,
         clientIn: InputStream,
         clientOut: OutputStream,
         remoteIn: InputStream,
         remoteOut: OutputStream,
         remoteSocket: Socket
     ) = coroutineScope {
-        val upstreamJob = launch(Dispatchers.IO) {
+        val upstreamJob = launch(relayDispatcher) {
             pipe(clientIn, remoteOut)
-            runCatching { remoteSocket.shutdownOutput() }
+            if (remoteSocket !is SSLSocket) {
+                runCatching { remoteSocket.shutdownOutput() }
+            }
         }
-        pipe(remoteIn, clientOut)
-        upstreamJob.cancel()
+        try {
+            pipe(remoteIn, clientOut)
+        } finally {
+            // Close both sockets immediately once server stream closes so clientIn.read() unblocks in <1ms
+            // instead of blocking a relay thread for 45 seconds.
+            runCatching { clientSocket.close() }
+            runCatching { remoteSocket.close() }
+            upstreamJob.cancel()
+        }
     }
 
     private fun pipe(input: InputStream, output: OutputStream) {
