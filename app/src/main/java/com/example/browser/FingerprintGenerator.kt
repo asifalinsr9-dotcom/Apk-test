@@ -74,9 +74,27 @@ data class BrowserFingerprint(
             """
             try {
               const cookieStore = new Map();
+              const isVisitorAnalyticsCookie = (name) => {
+                const n = String(name || '').trim();
+                return /^(_ga(_.*)?|_gid|_gat.*|_gali|_gcl_.*|_fbp|_fbc|_clck|_clsk|_ym_.*|_uetsid|_uetvid|__utm.*|_pin_unauth|_ttp|_tt_enable_cookie)$/.test(n);
+              };
+              const curHostSafe = () => (window.location && window.location.hostname ? window.location.hostname : '').toLowerCase();
+              try {
+                if (window.__ppAnalyticsBridge && window.__ppAnalyticsBridge.loadProfileCookies) {
+                  const savedJson = window.__ppAnalyticsBridge.loadProfileCookies(curHostSafe());
+                  const savedPairs = JSON.parse(savedJson || '[]');
+                  if (Array.isArray(savedPairs)) {
+                    savedPairs.forEach(pair => {
+                      if (Array.isArray(pair) && pair.length >= 2 && pair[0]) {
+                        cookieStore.set(String(pair[0]), String(pair[1] || ''));
+                      }
+                    });
+                  }
+                }
+              } catch (e) {}
               const applyCookieList = (items) => {
                 if (!Array.isArray(items)) return;
-                const curHost = (window.location && window.location.hostname ? window.location.hostname : '').toLowerCase();
+                const curHost = curHostSafe();
                 items.forEach(c => {
                   try {
                     const dom = String(c.domain || '').replace(/^\./, '').toLowerCase();
@@ -100,7 +118,10 @@ data class BrowserFingerprint(
                       nativeRaw.split(';').forEach(part => {
                         const eq = part.indexOf('=');
                         if (eq > 0) {
-                          merged.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
+                          const k = part.slice(0, eq).trim();
+                          if (!isVisitorAnalyticsCookie(k)) {
+                            merged.set(k, part.slice(eq + 1).trim());
+                          }
                         }
                       });
                     }
@@ -112,19 +133,33 @@ data class BrowserFingerprint(
                 },
                 set: function(raw) {
                   if (!raw) return;
-                  try {
-                    if (nativeCookieSet) nativeCookieSet.call(this, raw);
-                  } catch (e) {}
                   const first = String(raw).split(';')[0];
                   const eq = first.indexOf('=');
                   if (eq > 0) {
                     const k = first.slice(0, eq).trim();
                     const v = first.slice(eq + 1).trim();
-                    if (raw.toLowerCase().includes('max-age=0')) {
+                    const isDelete = raw.toLowerCase().includes('max-age=0');
+                    const analyticsOnly = isVisitorAnalyticsCookie(k);
+                    if (!analyticsOnly) {
+                      try {
+                        if (nativeCookieSet) nativeCookieSet.call(this, raw);
+                      } catch (e) {}
+                    } else {
+                      try {
+                        if (window.__ppAnalyticsBridge && window.__ppAnalyticsBridge.saveProfileCookie) {
+                          window.__ppAnalyticsBridge.saveProfileCookie(curHostSafe(), k, v, isDelete);
+                        }
+                      } catch (e) {}
+                    }
+                    if (isDelete) {
                       cookieStore.delete(k);
                     } else {
                       cookieStore.set(k, v);
                     }
+                  } else {
+                    try {
+                      if (nativeCookieSet) nativeCookieSet.call(this, raw);
+                    } catch (e) {}
                   }
                 },
                 configurable: true
@@ -150,6 +185,62 @@ data class BrowserFingerprint(
             ""
         }
 
+        val chromeMajor = Regex("""Chrome/(\d+)""").find(userAgent)?.groupValues?.getOrNull(1)
+        val edgeMajor = Regex("""Edg(?:A|iOS)?/(\d+)""").find(userAgent)?.groupValues?.getOrNull(1)
+        val isAppleOrFirefox = userAgent.contains("iPhone") ||
+            userAgent.contains("iPad") ||
+            userAgent.contains("Firefox/") ||
+            (userAgent.contains("Safari/") && !userAgent.contains("Chrome/") && !userAgent.contains("Chromium/"))
+        val uadPlatform = when {
+            userAgent.contains("Android") -> "Android"
+            userAgent.contains("Windows") -> "Windows"
+            userAgent.contains("Macintosh") || userAgent.contains("Mac OS") -> "macOS"
+            else -> "Linux"
+        }
+        val uaDataSpoofJs = if (isAppleOrFirefox || chromeMajor == null) {
+            "def(Navigator.prototype, 'userAgentData', () => undefined);"
+        } else {
+            val secondBrand = if (edgeMajor != null) "Microsoft Edge" else "Google Chrome"
+            val secondVer = edgeMajor ?: chromeMajor
+            val pVer = if (uadPlatform == "Windows") "15.0.0" else if (uadPlatform == "Android") "14.0.0" else "14.5.0"
+            """
+            try {
+              const uaBrands = [
+                { brand: 'Chromium', version: '$chromeMajor' },
+                { brand: '$secondBrand', version: '$secondVer' },
+                { brand: 'Not-A.Brand', version: '24' }
+              ];
+              const uaFullBrands = [
+                { brand: 'Chromium', version: '$chromeMajor.0.0.0' },
+                { brand: '$secondBrand', version: '$secondVer.0.0.0' },
+                { brand: 'Not-A.Brand', version: '24.0.0.0' }
+              ];
+              const fakeUaData = {
+                brands: uaBrands,
+                mobile: $isMobile,
+                platform: '$uadPlatform',
+                getHighEntropyValues: async function(hints) {
+                  return {
+                    architecture: ${if (isMobile) "'arm'" else "'x86'"},
+                    bitness: '64',
+                    brands: uaBrands,
+                    fullVersionList: uaFullBrands,
+                    mobile: $isMobile,
+                    model: '',
+                    platform: '$uadPlatform',
+                    platformVersion: '$pVer',
+                    uaFullVersion: '$chromeMajor.0.0.0'
+                  };
+                },
+                toJSON: function() {
+                  return { brands: uaBrands, mobile: $isMobile, platform: '$uadPlatform' };
+                }
+              };
+              def(Navigator.prototype, 'userAgentData', () => fakeUaData);
+            } catch (e) {}
+            """.trimIndent()
+        }
+
         return """
             (function() {
               if (window.__ppFingerprintApplied) return;
@@ -173,6 +264,7 @@ data class BrowserFingerprint(
               def(Navigator.prototype, 'language', () => '$escapedLang');
               def(Navigator.prototype, 'languages', () => ['$escapedLang', '$langShort']);
               def(Navigator.prototype, 'webdriver', () => false);
+              $uaDataSpoofJs
 
               // Ensure analytics trackers treat every active in-app browser as foreground & visible
               def(Document.prototype, 'hidden', () => false);
@@ -188,11 +280,23 @@ data class BrowserFingerprint(
               $storageSandboxJs
 
               try {
+                const canSendViaBridge = () => {
+                  try {
+                    const b = window.__ppAnalyticsBridge;
+                    if (!b) return false;
+                    if (typeof b.shouldInterceptBeacons === 'function') return !!b.shouldInterceptBeacons();
+                    return !!(b.sendRequest || b.sendBeacon);
+                  } catch (e) { return false; }
+                };
                 const isAnalyticsUrl = (rawUrl) => {
                   try {
                     const u = new URL(String(rawUrl || ''), window.location.href);
                     const h = u.hostname.toLowerCase();
                     const p = u.pathname.toLowerCase();
+                    if (h === 'stats.g.doubleclick.net' &&
+                        (p.indexOf('/g/collect') !== -1 || p.indexOf('/j/collect') !== -1)) {
+                      return true;
+                    }
                     if (h.indexOf('doubleclick.net') !== -1 ||
                         h.indexOf('googlesyndication.com') !== -1 ||
                         h.indexOf('googleadservices.com') !== -1 ||
@@ -213,20 +317,53 @@ data class BrowserFingerprint(
                     return false;
                   } catch (e) { return false; }
                 };
-                const serializeBody = (data) => {
+                const serializeBodySync = (data) => {
                   if (data == null) return '';
                   if (typeof data === 'string') return data;
                   if (data instanceof URLSearchParams) return data.toString();
+                  if (typeof FormData !== 'undefined' && data instanceof FormData) {
+                    const sp = new URLSearchParams();
+                    data.forEach((v, k) => { if (typeof v === 'string') sp.append(k, v); });
+                    return sp.toString();
+                  }
+                  if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+                    try {
+                      const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+                      return new TextDecoder().decode(bytes);
+                    } catch (e) { return ''; }
+                  }
                   try { return String(data); } catch (e) { return ''; }
+                };
+                const dispatchViaBridge = (absUrl, method, data, explicitCt) => {
+                  const b = window.__ppAnalyticsBridge;
+                  if (!b) return;
+                  const ct = explicitCt || (data && data.type ? String(data.type) : 'text/plain;charset=UTF-8');
+                  const sendNow = (bodyStr) => {
+                    if (typeof b.sendRequest === 'function') {
+                      b.sendRequest(absUrl, method || 'POST', bodyStr || '', ct);
+                    } else if (typeof b.sendBeacon === 'function') {
+                      b.sendBeacon(absUrl, bodyStr || '', ct);
+                    }
+                  };
+                  if (typeof Blob !== 'undefined' && data instanceof Blob) {
+                    if (typeof data.text === 'function') {
+                      data.text().then(txt => sendNow(txt)).catch(() => sendNow(''));
+                    } else {
+                      const reader = new FileReader();
+                      reader.onloadend = () => sendNow(typeof reader.result === 'string' ? reader.result : '');
+                      reader.readAsText(data);
+                    }
+                    return;
+                  }
+                  sendNow(serializeBodySync(data));
                 };
                 if (navigator.sendBeacon) {
                   const origBeacon = navigator.sendBeacon.bind(navigator);
                   navigator.sendBeacon = function(url, data) {
                     try {
-                      if (window.__ppAnalyticsBridge && window.__ppAnalyticsBridge.sendBeacon) {
+                      if (canSendViaBridge()) {
                         const abs = new URL(String(url), window.location.href).href;
-                        const ct = (data && data.type) ? String(data.type) : 'text/plain;charset=UTF-8';
-                        window.__ppAnalyticsBridge.sendBeacon(abs, serializeBody(data), ct);
+                        dispatchViaBridge(abs, 'POST', data, null);
                         return true;
                       }
                     } catch (e) {}
@@ -239,12 +376,12 @@ data class BrowserFingerprint(
                     try {
                       const reqUrl = typeof input === 'string' ? input : (input && input.url ? input.url : '');
                       const method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
-                      if (window.__ppAnalyticsBridge && window.__ppAnalyticsBridge.sendBeacon && isAnalyticsUrl(reqUrl) &&
+                      if (canSendViaBridge() && isAnalyticsUrl(reqUrl) &&
                           (method === 'POST' || (init && init.keepalive))) {
                         const abs = new URL(String(reqUrl), window.location.href).href;
-                        const body = init && init.body ? serializeBody(init.body) : '';
-                        window.__ppAnalyticsBridge.sendBeacon(abs, body, 'text/plain;charset=UTF-8');
-                        return Promise.resolve(new Response('', { status: 204 }));
+                        const ct = (init && init.headers && (init.headers['Content-Type'] || init.headers['content-type'])) || null;
+                        dispatchViaBridge(abs, method, init ? init.body : null, ct);
+                        return Promise.resolve(new Response(null, { status: 204 }));
                       }
                     } catch (e) {}
                     return origFetch(input, init);
@@ -260,11 +397,11 @@ data class BrowserFingerprint(
                   };
                   XMLHttpRequest.prototype.send = function(body) {
                     try {
-                      if (window.__ppAnalyticsBridge && window.__ppAnalyticsBridge.sendBeacon &&
+                      if (canSendViaBridge() &&
                           this.__ppMethod === 'POST' &&
                           this.__ppUrl && isAnalyticsUrl(this.__ppUrl)) {
                         const abs = new URL(this.__ppUrl, window.location.href).href;
-                        window.__ppAnalyticsBridge.sendBeacon(abs, serializeBody(body), 'text/plain;charset=UTF-8');
+                        dispatchViaBridge(abs, 'POST', body, null);
                         try {
                           Object.defineProperty(this, 'readyState', { value: 4, configurable: true });
                           Object.defineProperty(this, 'status', { value: 204, configurable: true });
@@ -441,8 +578,64 @@ object FingerprintGenerator {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36"
     )
 
+    private val modernGeneratedUserAgents: List<String> by lazy {
+        val androidModels = listOf(
+            "14; SM-S928B", "14; SM-S918B", "14; SM-A556E", "13; SM-A546B", "13; SM-G991B",
+            "14; Pixel 8 Pro", "14; Pixel 8", "15; Pixel 9", "13; Pixel 7", "14; 23127PN0CG",
+            "13; 23049PCD8G", "14; CPH2581", "14; V2307", "13; M2101K6G", "14; RMX3771"
+        )
+        val chromeVers = listOf("124.0.0.0", "126.0.0.0", "128.0.0.0", "129.0.0.0", "130.0.0.0", "131.0.0.0", "132.0.0.0")
+        val iosVers = listOf("17_2", "17_4_1", "17_5_1", "17_6_1", "18_0", "18_1_1", "18_2")
+        val list = ArrayList<String>(180)
+        for (model in androidModels) {
+            for (cv in chromeVers) {
+                list.add("Mozilla/5.0 (Linux; Android $model) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$cv Mobile Safari/537.36")
+            }
+        }
+        for (ios in iosVers) {
+            val safariTag = if (ios.startsWith("18")) "18.0" else "17.4"
+            list.add("Mozilla/5.0 (iPhone; CPU iPhone OS $ios like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/$safariTag Mobile/15E148 Safari/604.1")
+            list.add("Mozilla/5.0 (iPhone; CPU iPhone OS $ios like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.103 Mobile/15E148 Safari/604.1")
+            list.add("Mozilla/5.0 (iPhone; CPU iPhone OS $ios like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/132.0 Mobile/15E148 Safari/605.1.15")
+        }
+        for (cv in chromeVers) {
+            val major = cv.substringBefore('.')
+            list.add("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$cv Safari/537.36")
+            list.add("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$cv Safari/537.36 Edg/$cv")
+            list.add("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:$major.0) Gecko/20100101 Firefox/$major.0")
+            list.add("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$cv Safari/537.36")
+            list.add("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$cv Safari/537.36")
+        }
+        list.addAll(
+            listOf(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15",
+                "Mozilla/5.0 (iPad; CPU OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1",
+                "Mozilla/5.0 (iPad; CPU OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1"
+            )
+        )
+        list.distinct()
+    }
+
+    private fun isModernUserAgent(ua: String): Boolean {
+        val obsoleteMarkers = listOf(
+            "MSIE", "Trident", "Opera/9", "Presto", "BlackBerry", "Symbian",
+            "Windows NT 5.", "Windows NT 6.0", "Windows NT 6.1", "Windows NT 6.2", "Windows NT 6.3",
+            "Android 4.", "Android 5.", "Android 6.", "Android 7.", "Android 8.", "Android 9."
+        )
+        if (obsoleteMarkers.any { ua.contains(it, ignoreCase = true) }) return false
+        val chromeMatch = Regex("""Chrome/(\d+)""").find(ua)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (chromeMatch != null && chromeMatch < 110) return false
+        val ffMatch = Regex("""Firefox/(\d+)""").find(ua)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (ffMatch != null && ffMatch < 115) return false
+        val iosMatch = Regex("""(?:iPhone OS|CPU OS) (\d+)_""").find(ua)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (iosMatch != null && iosMatch < 15) return false
+        return chromeMatch != null || ffMatch != null || iosMatch != null || ua.contains("Version/17.") || ua.contains("Version/18.")
+    }
+
     private val uaLock = Any()
     private val customUaPool = mutableListOf<String>()
+    private val modernUaPool = mutableListOf<String>()
     private val uaDeck = ArrayDeque<String>()
 
     private val languages = listOf("en-US", "en-GB", "en-CA", "en-AU")
@@ -451,13 +644,14 @@ object FingerprintGenerator {
 
     fun init(context: android.content.Context) {
         synchronized(uaLock) {
-            if (customUaPool.size > 20) return
+            if (customUaPool.size > 20 && modernUaPool.isNotEmpty()) return
             runCatching {
                 context.assets.open("user_agents.json").bufferedReader().use { reader ->
                     val parsed = parseJsonStringArray(reader.readText())
                     if (parsed.isNotEmpty()) {
                         customUaPool.clear()
                         customUaPool.addAll(parsed.distinct())
+                        rebuildModernUaPoolLocked()
                         uaDeck.clear()
                     }
                 }
@@ -471,8 +665,14 @@ object FingerprintGenerator {
             customUaPool.size
         }
 
+    private fun rebuildModernUaPoolLocked() {
+        val modernFromAssets = customUaPool.filter { isModernUserAgent(it) }
+        modernUaPool.clear()
+        modernUaPool.addAll((modernFromAssets + modernGeneratedUserAgents).distinct())
+    }
+
     private fun ensurePoolLoadedLocked() {
-        if (customUaPool.isNotEmpty()) return
+        if (customUaPool.isNotEmpty() && modernUaPool.isNotEmpty()) return
         val devFiles = listOf(
             File("app/src/main/assets/user_agents.json"),
             File("src/main/assets/user_agents.json")
@@ -481,19 +681,25 @@ object FingerprintGenerator {
             if (file.isFile) {
                 val parsed = runCatching { parseJsonStringArray(file.readText()) }.getOrNull().orEmpty()
                 if (parsed.isNotEmpty()) {
+                    customUaPool.clear()
                     customUaPool.addAll(parsed.distinct())
+                    rebuildModernUaPoolLocked()
                     return
                 }
             }
         }
-        customUaPool.addAll(fallbackUserAgents)
+        if (customUaPool.isEmpty()) {
+            customUaPool.addAll(fallbackUserAgents)
+        }
+        rebuildModernUaPoolLocked()
     }
 
     fun nextUniqueUserAgent(excludeUa: String? = null): String {
         synchronized(uaLock) {
             ensurePoolLoadedLocked()
             if (uaDeck.isEmpty()) {
-                uaDeck.addAll(customUaPool.shuffled(Random))
+                val source = if (modernUaPool.isNotEmpty()) modernUaPool else customUaPool
+                uaDeck.addAll(source.shuffled(Random))
             }
             var chosen = uaDeck.removeFirst()
             if (chosen == excludeUa && uaDeck.isNotEmpty()) {

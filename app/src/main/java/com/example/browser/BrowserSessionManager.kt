@@ -55,6 +55,7 @@ import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.Dispatcher
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -141,6 +142,7 @@ class BrowserSessionManager(
     private val sessionUsedIps = ConcurrentHashMap.newKeySet<String>()
     private val verifiedProxyIps = ConcurrentHashMap<Long, String>()
     private val slotHttpClients = ConcurrentHashMap<Int, OkHttpClient>()
+    private val profileAnalyticsCookies = ConcurrentHashMap<String, ConcurrentHashMap<String, String>>()
     private val ioBridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val slotIpVerifiedUnique = ConcurrentHashMap<Int, Boolean>()
     private val consumedSingleProxyIds = ConcurrentHashMap.newKeySet<Long>()
@@ -395,6 +397,7 @@ class BrowserSessionManager(
         destroyAllWebViews()
         slotHttpClients.values.forEach { client -> runCatching { client.connectionPool.evictAll() } }
         slotHttpClients.clear()
+        profileAnalyticsCookies.clear()
         activeSlotIps.clear()
         activeSlotProxyIds.clear()
         sessionUsedIps.clear()
@@ -1164,18 +1167,17 @@ class BrowserSessionManager(
                     WebViewCompat.addDocumentStartJavaScript(this, injectionJs, setOf("*"))
                 }
             }
-            if (profile.assignedProxy != null) {
-                addJavascriptInterface(
-                    SlotAnalyticsBridge(
-                        slotIdx = slotIdx,
-                        profileId = profile.id,
-                        userAgent = fp.userAgent,
-                        language = fp.language,
-                        fallbackUrl = url
-                    ),
-                    "__ppAnalyticsBridge"
-                )
-            }
+            addJavascriptInterface(
+                SlotAnalyticsBridge(
+                    slotIdx = slotIdx,
+                    profileId = profile.id,
+                    userAgent = fp.userAgent,
+                    language = fp.language,
+                    fallbackUrl = url,
+                    routeBeaconsThroughClient = (profile.assignedProxy != null)
+                ),
+                "__ppAnalyticsBridge"
+            )
 
             webChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -1414,8 +1416,27 @@ class BrowserSessionManager(
             if (!hasCookie) {
                 runCatching {
                     val cmCookie = CookieManager.getInstance().getCookie(uri.toString())
-                    if (!cmCookie.isNullOrBlank()) {
-                        builder.header("Cookie", cmCookie)
+                    val nonAnalyticsCmPairs = cmCookie
+                        ?.split(';')
+                        ?.mapNotNull { part ->
+                            val idx = part.indexOf('=')
+                            if (idx <= 0) return@mapNotNull null
+                            val cName = part.substring(0, idx).trim()
+                            val cVal = part.substring(idx + 1).trim()
+                            if (cName.isEmpty() || isAnalyticsVisitorCookieName(cName)) null else (cName to cVal)
+                        }
+                        .orEmpty()
+                    if (nonAnalyticsCmPairs.isNotEmpty()) {
+                        val parsedHttpUrl = runCatching { client.cookieJar.loadForRequest(uri.toString().toHttpUrl()) }
+                            .getOrNull()
+                            .orEmpty()
+                        val merged = LinkedHashMap<String, String>()
+                        nonAnalyticsCmPairs.forEach { (k, v) -> merged[k] = v }
+                        parsedHttpUrl.forEach { c -> merged[c.name] = c.value }
+                        val headerValue = merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
+                        if (headerValue.isNotBlank()) {
+                            builder.header("Cookie", headerValue)
+                        }
                     }
                 }
             }
@@ -1432,7 +1453,10 @@ class BrowserSessionManager(
                     val cm = CookieManager.getInstance()
                     val finalUrlStr = resp.request.url.toString()
                     resp.headers("Set-Cookie").forEach { setCookie ->
-                        cm.setCookie(finalUrlStr, setCookie)
+                        val cookieName = setCookie.substringBefore('=').trim()
+                        if (cookieName.isNotEmpty() && !isAnalyticsVisitorCookieName(cookieName)) {
+                            cm.setCookie(finalUrlStr, setCookie)
+                        }
                     }
                 }
 
@@ -1525,30 +1549,99 @@ class BrowserSessionManager(
         private val profileId: String,
         private val userAgent: String,
         private val language: String,
-        private val fallbackUrl: String
+        private val fallbackUrl: String,
+        private val routeBeaconsThroughClient: Boolean
     ) {
         @JavascriptInterface
-        fun sendBeacon(targetUrl: String?, body: String?, contentType: String?) {
+        fun shouldInterceptBeacons(): Boolean = routeBeaconsThroughClient
+
+        @JavascriptInterface
+        fun loadProfileCookies(host: String?): String {
+            val map = profileAnalyticsCookies[profileId] ?: return "[]"
+            val cleanHost = host?.trim()?.lowercase().orEmpty()
+            val domainKey = extractRegistrableDomain(cleanHost)
+            val prefix = "$domainKey|"
+            val entries = map.entries
+                .filter { (k, _) -> domainKey.isEmpty() || k.startsWith(prefix) || !k.contains('|') }
+                .map { (k, v) ->
+                    val name = k.substringAfter('|')
+                    "[\"${escapeJsonString(name)}\",\"${escapeJsonString(v)}\"]"
+                }
+            return entries.joinToString(prefix = "[", postfix = "]", separator = ",")
+        }
+
+        @JavascriptInterface
+        fun saveProfileCookie(host: String?, name: String?, value: String?, deleteFlag: Boolean) {
+            val cleanName = name?.trim().orEmpty()
+            if (cleanName.isEmpty()) return
+            val domainKey = extractRegistrableDomain(host?.trim()?.lowercase().orEmpty())
+            val storageKey = "$domainKey|$cleanName"
+            val map = profileAnalyticsCookies.getOrPut(profileId) { ConcurrentHashMap() }
+            if (deleteFlag) {
+                map.remove(storageKey)
+            } else {
+                map[storageKey] = value.orEmpty()
+            }
+        }
+
+        @JavascriptInterface
+        fun sendRequest(targetUrl: String?, method: String?, body: String?, contentType: String?) {
             val cleanUrl = targetUrl?.trim().orEmpty()
             if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) return
             val client = slotHttpClients[slotIdx] ?: return
+            val normalizedMethod = method?.trim()?.uppercase()?.takeIf { it in setOf("GET", "HEAD", "POST", "PUT") } ?: "POST"
             ioBridgeScope.launch {
                 runCatching {
-                    val mediaType = (contentType?.takeIf { it.isNotBlank() } ?: "text/plain;charset=UTF-8").toMediaTypeOrNull()
-                    val reqBody = (body ?: "").toRequestBody(mediaType)
                     val builder = Request.Builder()
                         .url(cleanUrl)
-                        .post(reqBody)
                         .header("User-Agent", userAgent)
+                        .header("Accept", "*/*")
                         .header("Accept-Language", "$language,${language.substringBefore('-')};q=0.9")
+
+                    if (normalizedMethod == "GET") {
+                        builder.get()
+                    } else if (normalizedMethod == "HEAD") {
+                        builder.head()
+                    } else {
+                        val mediaType = (contentType?.takeIf { it.isNotBlank() } ?: "text/plain;charset=UTF-8").toMediaTypeOrNull()
+                        val reqBody = (body ?: "").toRequestBody(mediaType)
+                        builder.method(normalizedMethod, reqBody)
+                    }
+
                     val currentPage = _sessionState.value.profiles.firstOrNull { it.id == profileId }?.currentUrl ?: fallbackUrl
                     if (currentPage.startsWith("http")) {
                         builder.header("Referer", currentPage)
+                        runCatching {
+                            val parsedPage = currentPage.toHttpUrl()
+                            val originPort = if ((parsedPage.scheme == "http" && parsedPage.port == 80) ||
+                                (parsedPage.scheme == "https" && parsedPage.port == 443)
+                            ) "" else ":${parsedPage.port}"
+                            builder.header("Origin", "${parsedPage.scheme}://${parsedPage.host}$originPort")
+                        }
                     }
                     client.newCall(builder.build()).execute().close()
                 }
             }
         }
+
+        @JavascriptInterface
+        fun sendBeacon(targetUrl: String?, body: String?, contentType: String?) {
+            sendRequest(targetUrl, "POST", body, contentType)
+        }
+    }
+
+    private fun extractRegistrableDomain(host: String): String {
+        val clean = host.trim().lowercase().removePrefix("www.")
+        if (clean.isEmpty()) return ""
+        val parts = clean.split('.')
+        return if (parts.size >= 2) "${parts[parts.size - 2]}.${parts[parts.size - 1]}" else clean
+    }
+
+    private fun escapeJsonString(raw: String): String {
+        return raw.replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\n", "")
+            .replace("\r", "")
     }
 
     private fun captureSlotPreview(slotIdx: Int, force: Boolean = false) {
@@ -1578,6 +1671,7 @@ class BrowserSessionManager(
 
     private fun destroySlotWebView(slotIdx: Int) {
         lastPreviewCaptureMs.remove(slotIdx)
+        slotProfileIds[slotIdx]?.let { profileAnalyticsCookies.remove(it) }
         _slotPreviews.update { it - slotIdx }
         slotHttpClients.remove(slotIdx)?.let { old ->
             runCatching { old.connectionPool.evictAll() }
@@ -1709,5 +1803,13 @@ class BrowserSessionManager(
         ): Boolean {
             return proxyPoolMode == ProxyPoolMode.SINGLE && hadLiveProxies && nextProxy == null
         }
+
+        internal fun isAnalyticsVisitorCookieName(name: String): Boolean {
+            return ANALYTICS_VISITOR_COOKIE_REGEX.matches(name.trim())
+        }
+
+        private val ANALYTICS_VISITOR_COOKIE_REGEX = Regex(
+            "^(_ga(_.*)?|_gid|_gat.*|_gali|_gcl_.*|_fbp|_fbc|_clck|_clsk|_ym_.*|_uetsid|_uetvid|__utm.*|_pin_unauth|_ttp|_tt_enable_cookie)$"
+        )
     }
 }

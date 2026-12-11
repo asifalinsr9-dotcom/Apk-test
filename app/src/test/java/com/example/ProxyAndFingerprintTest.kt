@@ -128,6 +128,7 @@ class ProxyAndFingerprintTest {
             FingerprintGenerator.generate(cycleNumber = idx, profileIndex = (idx % 20) + 1).userAgent
         }
         assertEquals(100, generatedUas.toSet().size)
+        assertTrue(generatedUas.none { it.contains("MSIE", ignoreCase = true) || it.contains("Trident", ignoreCase = true) || it.contains("Opera/9") })
     }
 
     @Test
@@ -165,9 +166,18 @@ class ProxyAndFingerprintTest {
         val fp = FingerprintGenerator.generate(cycleNumber = 1, profileIndex = 1)
         val js = fp.buildInjectionScript(isolateStorage = true)
         assertTrue(js.contains("__ppAnalyticsBridge"))
-        assertTrue(js.contains("sendBeacon"))
+        assertTrue(js.contains("sendRequest"))
+        assertTrue(js.contains("new Response(null, { status: 204 })"))
+        assertTrue(js.contains("isVisitorAnalyticsCookie"))
+        assertTrue(js.contains("userAgentData"))
         assertTrue(js.contains("googlesyndication.com"))
         assertTrue(js.contains("this.__ppMethod === 'POST'"))
+
+        assertTrue(com.example.browser.BrowserSessionManager.isAnalyticsVisitorCookieName("_ga"))
+        assertTrue(com.example.browser.BrowserSessionManager.isAnalyticsVisitorCookieName("_ga_XYZ123"))
+        assertTrue(com.example.browser.BrowserSessionManager.isAnalyticsVisitorCookieName("_clck"))
+        assertTrue(!com.example.browser.BrowserSessionManager.isAnalyticsVisitorCookieName("cf_clearance"))
+        assertTrue(!com.example.browser.BrowserSessionManager.isAnalyticsVisitorCookieName("IDE"))
     }
 
     @Test
