@@ -392,10 +392,17 @@ private fun BrowserProfileCard(
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
+                        val geoSuffix = profile.ipGeoInfo?.summaryBadge?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
                         Text(
-                            text = "Running IP: ${profile.currentExitIp ?: if (profile.assignedProxy != null) "Checking IP..." else "Direct"}",
+                            text = "Running IP: ${profile.currentExitIp ?: if (profile.assignedProxy != null) "Checking IP..." else "Direct"}$geoSuffix",
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (!profile.currentExitIp.isNullOrBlank()) EmeraldLive else AmberPulse,
+                            color = if (profile.ipGeoInfo?.isHosting == true) {
+                                AmberPulse
+                            } else if (!profile.currentExitIp.isNullOrBlank()) {
+                                EmeraldLive
+                            } else {
+                                AmberPulse
+                            },
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -418,7 +425,8 @@ private fun BrowserProfileCard(
             LinearProgressIndicator(
                 progress = {
                     if (profile.phase == BrowserPhase.WAITING_10S) {
-                        ((10 - profile.phaseRemainingSeconds) / 10f).coerceIn(0f, 1f)
+                        val totalInit = profile.initialWaitSeconds.coerceAtLeast(1).toFloat()
+                        ((totalInit - profile.phaseRemainingSeconds) / totalInit).coerceIn(0f, 1f)
                     } else {
                         scrollProgress
                     }
@@ -438,9 +446,10 @@ private fun BrowserProfileCard(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 FingerprintChip("Source: ${profile.trafficSource.label}", highlightColor = ElectricCyan)
+                FingerprintChip("${profile.sessionArchetype.label} (${profile.pagesVisitedCount}p)")
+                FingerprintChip("TZ: ${fp.timezone.substringAfter('/')} • ${fp.language}")
                 FingerprintChip("Screen: ${fp.screenWidth}x${fp.screenHeight}")
                 FingerprintChip("Canvas: ${fp.canvasHash}")
-                FingerprintChip("ID: ${fp.deviceId.take(13)}")
                 FingerprintChip("GPU: ${fp.webglRenderer.take(22)}")
             }
 

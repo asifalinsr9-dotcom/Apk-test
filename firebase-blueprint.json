@@ -1,0 +1,98 @@
+{
+  "entities": {
+    "LicenseKey": {
+      "title": "LicenseKey",
+      "description": "Single-device software license key managed by admin and bound on first activation",
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": "string",
+          "description": "Admin-assigned customer or label name"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "disabled"],
+          "description": "Current activation state controlled by admin"
+        },
+        "boundDeviceId": {
+          "type": "string",
+          "description": "Unique hardware device hash locked on first activation, or empty when unbound"
+        },
+        "boundDeviceName": {
+          "type": "string",
+          "description": "Human-readable device model name locked to this key"
+        },
+        "boundUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the account bound to this key, or empty when unbound"
+        },
+        "boundEmail": {
+          "type": "string",
+          "description": "Verified email of the bound account, or empty when unbound"
+        },
+        "maxDevices": {
+          "type": "integer",
+          "description": "Maximum allowed concurrent devices (enforced to 1)"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional expiration timestamp"
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest device verification (FieldValue.serverTimestamp())"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp (FieldValue.serverTimestamp())"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last modification server timestamp (FieldValue.serverTimestamp())"
+        }
+      },
+      "required": [
+        "label",
+        "status",
+        "boundDeviceId",
+        "boundDeviceName",
+        "boundUid",
+        "boundEmail",
+        "maxDevices",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminAccount": {
+      "title": "AdminAccount",
+      "description": "Optional secondary admin accounts authorized to manage license keys",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "description": "Admin email address"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp (FieldValue.serverTimestamp())"
+        }
+      },
+      "required": ["email", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/licenses/{licenseId}": {
+      "schema": { "$ref": "#/entities/LicenseKey" },
+      "description": "License keys collection supporting 1-device hardware binding and remote admin revocation"
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminAccount" },
+      "description": "Admin UIDs allowed to manage license keys from app or website dashboard"
+    }
+  }
+}

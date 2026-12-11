@@ -29,6 +29,7 @@ import com.example.data.CustomCookie
 import com.example.data.ProxyEntity
 import com.example.data.ProxyPoolMode
 import com.example.data.TrafficSource
+import com.example.network.IpGeoInfo
 import com.example.network.LocalProxyServer
 import com.example.network.ProxyChecker
 import kotlinx.coroutines.CoroutineScope
@@ -81,6 +82,17 @@ enum class BrowserPhase(val label: String) {
     ERROR("Load Error")
 }
 
+enum class SessionArchetype(
+    val label: String,
+    val durationRange: IntRange,
+    val scrollUpChance: Int,
+    val maxArticleHops: Int
+) {
+    QUICK_SKIM("Quick Skim", 50..85, 16, 1),
+    STANDARD_READ("Standard Read", 95..155, 24, 2),
+    DEEP_EXPLORER("Deep Read", 165..240, 31, 3)
+}
+
 data class BrowserProfileState(
     val id: String,
     val index: Int,
@@ -90,11 +102,15 @@ data class BrowserProfileState(
     val fingerprint: BrowserFingerprint,
     val assignedProxy: ProxyEntity?,
     val currentExitIp: String? = null,
+    val ipGeoInfo: IpGeoInfo? = null,
+    val sessionArchetype: SessionArchetype = SessionArchetype.STANDARD_READ,
+    val initialWaitSeconds: Int = 8,
+    val pagesVisitedCount: Int = 1,
     val customCookieCount: Int = 0,
     val trafficSource: TrafficSource = TrafficSource.GOOGLE_SEARCH,
     val phase: BrowserPhase = BrowserPhase.LOADING,
-    val phaseRemainingSeconds: Int = 10,
-    val totalScrollSeconds: Int = 150,
+    val phaseRemainingSeconds: Int = 8,
+    val totalScrollSeconds: Int = 130,
     val scrollElapsedSeconds: Int = 0,
     val loadProgress: Int = 0,
     val pageTitle: String = "",
@@ -282,6 +298,7 @@ class BrowserSessionManager(
                         } else {
                             null
                         }
+                        val ipGeo = resolvedExitIp?.let { ProxyChecker.lookupIpGeo(it) }
                         buildFreshProfile(
                             slotIdx = slotIdx,
                             generation = 1,
@@ -289,6 +306,7 @@ class BrowserSessionManager(
                             cleanedUrls = cleanedUrls,
                             assignedProxy = assignedProxy,
                             exitIp = resolvedExitIp,
+                            ipGeo = ipGeo,
                             cookieCount = customCookies.size,
                             trafficSource = trafficSource
                         )
@@ -522,6 +540,7 @@ class BrowserSessionManager(
         cleanedUrls: List<String>,
         assignedProxy: ProxyEntity?,
         exitIp: String?,
+        ipGeo: IpGeoInfo? = null,
         cookieCount: Int = activeCustomCookies.size,
         trafficSource: TrafficSource = activeTrafficSource,
         excludeUserAgent: String? = null
@@ -529,10 +548,23 @@ class BrowserSessionManager(
         val fp = FingerprintGenerator.generate(
             cycleNumber = generation,
             profileIndex = slotIdx,
-            excludeUserAgent = excludeUserAgent
+            excludeUserAgent = excludeUserAgent,
+            preferredLanguage = ipGeo?.countryCode?.let { ProxyChecker.localeForCountryCode(it) },
+            timezone = ipGeo?.timezone?.takeIf { it.isNotBlank() } ?: "America/New_York",
+            timezoneOffsetMinutes = ipGeo?.timezoneOffsetMinutes ?: 300,
+            countryCode = ipGeo?.countryCode
         )
         val chosenUrl = cleanedUrls.random()
-        val scrollTotal = Random.nextInt(120, 181) // 2 to 3 minutes
+        val archetypeRoll = Random.nextInt(100)
+        val archetype = when {
+            isArticleExplorer && archetypeRoll < 55 -> SessionArchetype.DEEP_EXPLORER
+            isArticleExplorer -> SessionArchetype.STANDARD_READ
+            archetypeRoll < 22 -> SessionArchetype.QUICK_SKIM
+            archetypeRoll < 72 -> SessionArchetype.STANDARD_READ
+            else -> SessionArchetype.DEEP_EXPLORER
+        }
+        val initialWait = Random.nextInt(4, 14)
+        val scrollTotal = Random.nextInt(archetype.durationRange.first, archetype.durationRange.last + 1)
         return BrowserProfileState(
             id = fp.profileId,
             index = slotIdx,
@@ -542,10 +574,14 @@ class BrowserSessionManager(
             fingerprint = fp,
             assignedProxy = assignedProxy,
             currentExitIp = exitIp,
+            ipGeoInfo = ipGeo,
+            sessionArchetype = archetype,
+            initialWaitSeconds = initialWait,
+            pagesVisitedCount = 1,
             customCookieCount = cookieCount,
             trafficSource = trafficSource,
             phase = BrowserPhase.LOADING,
-            phaseRemainingSeconds = 10,
+            phaseRemainingSeconds = initialWait,
             totalScrollSeconds = scrollTotal,
             scrollElapsedSeconds = 0,
             currentUrl = chosenUrl
@@ -798,11 +834,13 @@ class BrowserSessionManager(
         while (scope.isActive && masterJob?.isActive == true) {
             slotProfileIds[slotIdx] = currentProfile.id
             createAndLaunchWebView(currentProfile, currentProfile.currentUrl)
+            val geoSuffix = currentProfile.ipGeoInfo?.summaryBadge?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
             addLog(
-                "Browser #$slotIdx opened ${currentProfile.currentUrl} (${currentProfile.trafficSource.label}) • IP ${currentProfile.currentExitIp ?: "Direct"}"
+                "Browser #$slotIdx opened ${currentProfile.currentUrl} (${currentProfile.sessionArchetype.label}) • IP ${currentProfile.currentExitIp ?: "Direct"}$geoSuffix",
+                isWarning = currentProfile.ipGeoInfo?.isHosting == true
             )
 
-            // Execute single browser lifecycle (10s wait -> optional random article + 30s wait -> 2-3m human scroll)
+            // Execute randomized non-repetitive browser lifecycle
             runSingleProfileLifecycle(currentProfile)
 
             if (!scope.isActive || masterJob?.isActive != true) break
@@ -815,7 +853,7 @@ class BrowserSessionManager(
             activeSlotIps.remove(slotIdx)
             activeSlotProxyIds.remove(slotIdx)
 
-            delay(450L)
+            delay(Random.nextLong(350L, 950L))
             if (!scope.isActive || masterJob?.isActive != true) break
 
             val (nextProxy, nextIp) = if (liveProxies.isNotEmpty()) {
@@ -862,6 +900,7 @@ class BrowserSessionManager(
             } else {
                 null
             }
+            val nextIpGeo = resolvedNextIp?.let { ProxyChecker.lookupIpGeo(it) }
 
             val nextProfile = buildFreshProfile(
                 slotIdx = slotIdx,
@@ -870,6 +909,7 @@ class BrowserSessionManager(
                 cleanedUrls = cleanedUrls,
                 assignedProxy = nextProxy,
                 exitIp = resolvedNextIp,
+                ipGeo = nextIpGeo,
                 cookieCount = activeCustomCookies.size,
                 trafficSource = activeTrafficSource,
                 excludeUserAgent = previousUa
@@ -898,9 +938,10 @@ class BrowserSessionManager(
     private suspend fun runSingleProfileLifecycle(profile: BrowserProfileState) {
         val slotIdx = profile.index
         val profileId = profile.id
+        val initWait = profile.initialWaitSeconds.coerceIn(3, 18)
 
-        // Phase 1: Initial 10 second wait
-        for (sec in 10 downTo 1) {
+        // Phase 1: Randomized initial page dwell (4-13s instead of uniform 10s)
+        for (sec in initWait downTo 1) {
             if (!scope.isActive || masterJob?.isActive != true) return
             updateProfileById(profileId) {
                 it.copy(phase = BrowserPhase.WAITING_10S, phaseRemainingSeconds = sec)
@@ -911,8 +952,7 @@ class BrowserSessionManager(
             delay(1000L)
         }
 
-        // Duplicate IP safety re-check after page launch (Rotating pool only): if another concurrent slot
-        // ended up with the same IP while unique IPs are expected, automatically switch proxy and refresh!
+        // Duplicate IP safety re-check after page launch (Rotating pool only)
         val myIp = _sessionState.value.profiles.firstOrNull { it.id == profileId }?.currentExitIp
         if (activeProxyPoolMode == ProxyPoolMode.ROTATING && !myIp.isNullOrBlank() && slotIpVerifiedUnique[slotIdx] == true) {
             val duplicateExists = activeSlotIps.any { (otherSlot, otherIp) ->
@@ -926,44 +966,83 @@ class BrowserSessionManager(
 
         var elapsedMs = 0L
         val targetMs = profile.totalScrollSeconds * 1000L
+        val scrollUpChance = profile.sessionArchetype.scrollUpChance
+        val isMobile = profile.fingerprint.isMobile
 
-        // Special 2-of-5 behavior: brief landing scroll, then open a random article inside the website,
-        // wait 30 seconds on that article, then scroll!
-        if (profile.isArticleExplorer) {
-            val preClickMs = Random.nextLong(5000L, 9000L).coerceAtMost(targetMs)
-            elapsedMs = runHumanScrollWindow(slotIdx, profileId, profile.totalScrollSeconds, elapsedMs, elapsedMs + preClickMs)
+        // Varied internal browsing hops based on session archetype
+        val plannedHops = when {
+            profile.isArticleExplorer -> Random.nextInt(1, profile.sessionArchetype.maxArticleHops + 1)
+            profile.sessionArchetype == SessionArchetype.DEEP_EXPLORER -> Random.nextInt(1, 3)
+            profile.sessionArchetype == SessionArchetype.STANDARD_READ && Random.nextInt(100) < 35 -> 1
+            else -> 0
+        }
 
-            if (scope.isActive && masterJob?.isActive == true && elapsedMs < targetMs) {
-                val articleUrl = findRandomInternalArticleUrl(slotIdx)
-                if (!articleUrl.isNullOrBlank()) {
-                    val internalReferer = profile.currentUrl
-                    if (internalReferer.isNotBlank()) {
-                        activeWebViews[slotIdx]?.loadUrl(articleUrl, mapOf("Referer" to internalReferer))
+        val visitedArticleUrls = mutableSetOf(profile.currentUrl)
+        var currentPageUrl = profile.currentUrl
+
+        for (hop in 1..plannedHops) {
+            if (!scope.isActive || masterJob?.isActive != true || elapsedMs >= targetMs - 18_000L) break
+
+            val preClickMs = Random.nextLong(6000L, 18000L).coerceAtMost((targetMs - elapsedMs) / 2)
+            elapsedMs = runHumanScrollWindow(
+                slotIdx = slotIdx,
+                profileId = profileId,
+                totalScrollSeconds = profile.totalScrollSeconds,
+                startElapsedMs = elapsedMs,
+                endElapsedMs = elapsedMs + preClickMs,
+                scrollUpChance = scrollUpChance,
+                isMobile = isMobile
+            )
+
+            if (!scope.isActive || masterJob?.isActive != true || elapsedMs >= targetMs - 10_000L) break
+
+            val articleUrl = findRandomInternalArticleUrl(slotIdx, visitedArticleUrls)
+            if (!articleUrl.isNullOrBlank()) {
+                visitedArticleUrls.add(articleUrl)
+                scrollLinkIntoViewAndAim(slotIdx, articleUrl, isMobile)
+                delay(Random.nextLong(700L, 1650L))
+
+                val webView = activeWebViews[slotIdx]
+                if (webView != null) {
+                    if (currentPageUrl.isNotBlank()) {
+                        webView.loadUrl(articleUrl, mapOf("Referer" to currentPageUrl))
                     } else {
-                        activeWebViews[slotIdx]?.loadUrl(articleUrl)
+                        webView.loadUrl(articleUrl)
                     }
-                    updateProfileById(profileId) {
-                        it.copy(
-                            articleOpened = true,
-                            currentUrl = articleUrl,
-                            phase = BrowserPhase.ARTICLE_WAIT_30S,
-                            phaseRemainingSeconds = 30
-                        )
-                    }
-                    addLog("Browser #$slotIdx opened random article -> waiting 30s")
+                }
+                currentPageUrl = articleUrl
+                val articleWaitSec = Random.nextInt(12, 37)
+                updateProfileById(profileId) {
+                    it.copy(
+                        articleOpened = true,
+                        pagesVisitedCount = it.pagesVisitedCount + 1,
+                        currentUrl = articleUrl,
+                        phase = BrowserPhase.ARTICLE_WAIT_30S,
+                        phaseRemainingSeconds = articleWaitSec
+                    )
+                }
+                addLog("Browser #$slotIdx navigated to page #${hop + 1} (${articleWaitSec}s read)")
 
-                    for (sec in 30 downTo 1) {
-                        if (!scope.isActive || masterJob?.isActive != true) return
-                        updateProfileById(profileId) {
-                            it.copy(phase = BrowserPhase.ARTICLE_WAIT_30S, phaseRemainingSeconds = sec)
-                        }
-                        delay(1000L)
+                for (sec in articleWaitSec downTo 1) {
+                    if (!scope.isActive || masterJob?.isActive != true) return
+                    updateProfileById(profileId) {
+                        it.copy(phase = BrowserPhase.ARTICLE_WAIT_30S, phaseRemainingSeconds = sec)
                     }
+                    if (sec % 3 == 0) captureSlotPreview(slotIdx)
+                    delay(1000L)
                 }
             }
         }
 
-        runHumanScrollWindow(slotIdx, profileId, profile.totalScrollSeconds, elapsedMs, targetMs)
+        runHumanScrollWindow(
+            slotIdx = slotIdx,
+            profileId = profileId,
+            totalScrollSeconds = profile.totalScrollSeconds,
+            startElapsedMs = elapsedMs,
+            endElapsedMs = targetMs,
+            scrollUpChance = scrollUpChance,
+            isMobile = isMobile
+        )
     }
 
     private suspend fun runHumanScrollWindow(
@@ -971,20 +1050,27 @@ class BrowserSessionManager(
         profileId: String,
         totalScrollSeconds: Int,
         startElapsedMs: Long,
-        endElapsedMs: Long
+        endElapsedMs: Long,
+        scrollUpChance: Int = 24,
+        isMobile: Boolean = true
     ): Long {
         var elapsedMs = startElapsedMs
         while (elapsedMs < endElapsedMs && scope.isActive && masterJob?.isActive == true) {
-            val stepsInBurst = Random.nextInt(2, 6)
+            val stepsInBurst = Random.nextInt(1, 6)
             for (step in 0 until stepsInBurst) {
                 if (elapsedMs >= endElapsedMs || masterJob?.isActive != true) break
 
                 val roll = Random.nextInt(100)
-                val isScrollUp = roll < 24
+                val isScrollUp = roll < scrollUpChance
+                val speedProfile = Random.nextInt(100)
                 val delta = if (isScrollUp) {
-                    -Random.nextInt(90, 290)
+                    -Random.nextInt(75, 290)
                 } else {
-                    Random.nextInt(150, 440)
+                    when {
+                        speedProfile < 25 -> Random.nextInt(55, 145)   // micro reading nudge
+                        speedProfile < 80 -> Random.nextInt(165, 365)  // normal paragraph scroll
+                        else -> Random.nextInt(370, 610)               // quick skim swipe
+                    }
                 }
 
                 updateProfileById(profileId) {
@@ -997,17 +1083,28 @@ class BrowserSessionManager(
                     )
                 }
 
-                performSmoothHumanScroll(slotIdx, delta)
+                performSmoothHumanScroll(slotIdx, delta, isMobile)
                 captureSlotPreview(slotIdx)
 
-                val stepDelay = Random.nextLong(650L, 1450L)
+                val stepDelay = when {
+                    speedProfile < 25 -> Random.nextLong(950L, 2100L)
+                    speedProfile < 80 -> Random.nextLong(550L, 1450L)
+                    else -> Random.nextLong(380L, 880L)
+                }
                 delay(stepDelay)
                 elapsedMs += stepDelay
             }
 
             if (elapsedMs >= endElapsedMs || masterJob?.isActive != true) break
 
-            val pauseMs = Random.nextLong(1800L, 5200L).coerceAtMost(endElapsedMs - elapsedMs)
+            // Varied reading pause: brief glance (1.1-2.8s), normal paragraph (3-7s), occasional deep read (8-13s)
+            val pauseRoll = Random.nextInt(100)
+            val rawPauseMs = when {
+                pauseRoll < 30 -> Random.nextLong(1100L, 2800L)
+                pauseRoll < 82 -> Random.nextLong(3000L, 7200L)
+                else -> Random.nextLong(7800L, 13200L)
+            }
+            val pauseMs = rawPauseMs.coerceAtMost(endElapsedMs - elapsedMs)
             val pauseStart = elapsedMs
             while (elapsedMs - pauseStart < pauseMs && masterJob?.isActive == true) {
                 val tick = (pauseMs - (elapsedMs - pauseStart)).coerceAtMost(500L)
@@ -1026,13 +1123,20 @@ class BrowserSessionManager(
         return elapsedMs
     }
 
-    private suspend fun findRandomInternalArticleUrl(slotIdx: Int): String? {
+    private suspend fun findRandomInternalArticleUrl(
+        slotIdx: Int,
+        excludedUrls: Set<String> = emptySet()
+    ): String? {
         val webView = activeWebViews[slotIdx] ?: return null
+        val excludedJson = excludedUrls.joinToString(prefix = "[", postfix = "]", separator = ",") {
+            "\"${escapeJsonString(it.split('#').first().trimEnd('/'))}\""
+        }
         val js = """
             (function() {
               try {
                 const curHost = window.location.hostname.replace(/^www\./, '');
                 const curHref = window.location.href.split('#')[0].replace(/\/+$/, '');
+                const visited = new Set($excludedJson);
                 const badExt = /\.(png|jpe?g|gif|webp|svg|pdf|zip|mp4|mp3|css|js|xml|json)$/i;
                 const badPath = /\/(login|signin|signup|register|wp-admin|wp-login|cart|checkout|privacy|terms|contact|about|tag|category|author|page)\b/i;
 
@@ -1043,7 +1147,7 @@ class BrowserSessionManager(
                     const linkHost = u.hostname.replace(/^www\./, '');
                     if (linkHost !== curHost) return false;
                     const clean = u.href.split('#')[0].replace(/\/+$/, '');
-                    if (!clean || clean === curHref) return false;
+                    if (!clean || clean === curHref || visited.has(clean)) return false;
                     if (badExt.test(u.pathname)) return false;
                     const text = (a.innerText || a.textContent || '').trim();
                     if (text.length < 4 && !a.querySelector('img, h1, h2, h3')) return false;
@@ -1075,8 +1179,38 @@ class BrowserSessionManager(
         }
     }
 
-    private fun performSmoothHumanScroll(slotIdx: Int, deltaY: Int) {
+    private fun scrollLinkIntoViewAndAim(slotIdx: Int, targetUrl: String, isMobile: Boolean) {
         val webView = activeWebViews[slotIdx] ?: return
+        val escaped = escapeJsonString(targetUrl)
+        val js = """
+            (function() {
+              try {
+                const links = Array.from(document.querySelectorAll('a[href]'));
+                const el = links.find(a => a.href === "$escaped");
+                if (el) {
+                  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                  const rect = el.getBoundingClientRect();
+                  const cx = Math.max(10, Math.round(rect.left + rect.width * 0.4));
+                  const cy = Math.max(10, Math.round(rect.top + rect.height * 0.5));
+                  el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: cx, clientY: cy }));
+                  if ($isMobile && window.Touch) {
+                    const t = new Touch({ identifier: Date.now() % 10000, target: el, clientX: cx, clientY: cy, pageX: cx, pageY: cy + window.scrollY });
+                    el.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, cancelable: true, touches: [t], targetTouches: [t], changedTouches: [t] }));
+                    el.dispatchEvent(new TouchEvent('touchend', { bubbles: true, cancelable: true, touches: [], targetTouches: [], changedTouches: [t] }));
+                  }
+                }
+              } catch (e) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
+    private fun performSmoothHumanScroll(slotIdx: Int, deltaY: Int, isMobile: Boolean = true) {
+        val webView = activeWebViews[slotIdx] ?: return
+        val x1 = Random.nextInt(45, 290)
+        val y1 = Random.nextInt(180, 520)
+        val x2 = (x1 + Random.nextInt(-18, 19)).coerceIn(20, 340)
+        val y2 = (y1 - (deltaY / 3).coerceIn(-160, 160)).coerceIn(40, 700)
         val js = """
             (function() {
               try {
@@ -1088,12 +1222,25 @@ class BrowserSessionManager(
                 } else if (curY + targetDelta < 0) {
                   targetDelta = Math.abs(targetDelta);
                 }
+                if ($isMobile && window.Touch) {
+                  try {
+                    const tgt = document.elementFromPoint($x1, $y1) || document.body;
+                    const tid = (Date.now() % 9000) + 1;
+                    const tStart = new Touch({ identifier: tid, target: tgt, clientX: $x1, clientY: $y1, pageX: $x1, pageY: $y1 + curY });
+                    const tMove = new Touch({ identifier: tid, target: tgt, clientX: $x2, clientY: $y2, pageX: $x2, pageY: $y2 + curY });
+                    tgt.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, cancelable: true, touches: [tStart], targetTouches: [tStart], changedTouches: [tStart] }));
+                    tgt.dispatchEvent(new TouchEvent('touchmove', { bubbles: true, cancelable: true, touches: [tMove], targetTouches: [tMove], changedTouches: [tMove] }));
+                    tgt.dispatchEvent(new TouchEvent('touchend', { bubbles: true, cancelable: true, touches: [], targetTouches: [], changedTouches: [tMove] }));
+                  } catch (eT) {}
+                } else {
+                  document.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: targetDelta, clientX: $x1, clientY: $y1 }));
+                }
                 window.scrollBy({ top: targetDelta, left: 0, behavior: 'smooth' });
                 window.dispatchEvent(new Event('scroll', { bubbles: true }));
                 document.dispatchEvent(new MouseEvent('mousemove', {
                   bubbles: true,
-                  clientX: ${Random.nextInt(40, 300)},
-                  clientY: ${Random.nextInt(80, 500)}
+                  clientX: $x2,
+                  clientY: $y2
                 }));
               } catch (e) {}
             })();
@@ -1171,8 +1318,7 @@ class BrowserSessionManager(
                 SlotAnalyticsBridge(
                     slotIdx = slotIdx,
                     profileId = profile.id,
-                    userAgent = fp.userAgent,
-                    language = fp.language,
+                    fingerprint = fp,
                     fallbackUrl = url,
                     routeBeaconsThroughClient = (profile.assignedProxy != null)
                 ),
@@ -1405,7 +1551,13 @@ class BrowserSessionManager(
             var hasCookie = false
             req.requestHeaders.forEach { (k, v) ->
                 val lower = k.lowercase()
-                if (lower == "accept-encoding" || lower == "host" || lower == "content-length" || lower == "connection") {
+                if (lower == "accept-encoding" ||
+                    lower == "host" ||
+                    lower == "content-length" ||
+                    lower == "connection" ||
+                    lower == "x-requested-with" ||
+                    lower.startsWith("sec-ch-ua")
+                ) {
                     return@forEach
                 }
                 if (lower == "user-agent") hasUa = true
@@ -1443,6 +1595,9 @@ class BrowserSessionManager(
             val fp = profile.fingerprint
             if (!hasUa) builder.header("User-Agent", fp.userAgent)
             if (!hasLang) builder.header("Accept-Language", "${fp.language},${fp.language.substringBefore('-')};q=0.9")
+            fp.secChUaHeader?.let { builder.header("Sec-CH-UA", it) }
+            fp.secChUaMobileHeader?.let { builder.header("Sec-CH-UA-Mobile", it) }
+            fp.secChUaPlatformHeader?.let { builder.header("Sec-CH-UA-Platform", it) }
             val trafficRef = profile.trafficSource.referrerUrl
             if (req.isForMainFrame && !trafficRef.isNullOrBlank() && req.requestHeaders.keys.none { it.equals("Referer", true) }) {
                 builder.header("Referer", trafficRef)
@@ -1547,8 +1702,7 @@ class BrowserSessionManager(
     private inner class SlotAnalyticsBridge(
         private val slotIdx: Int,
         private val profileId: String,
-        private val userAgent: String,
-        private val language: String,
+        private val fingerprint: BrowserFingerprint,
         private val fallbackUrl: String,
         private val routeBeaconsThroughClient: Boolean
     ) {
@@ -1594,9 +1748,12 @@ class BrowserSessionManager(
                 runCatching {
                     val builder = Request.Builder()
                         .url(cleanUrl)
-                        .header("User-Agent", userAgent)
+                        .header("User-Agent", fingerprint.userAgent)
                         .header("Accept", "*/*")
-                        .header("Accept-Language", "$language,${language.substringBefore('-')};q=0.9")
+                        .header("Accept-Language", "${fingerprint.language},${fingerprint.language.substringBefore('-')};q=0.9")
+                    fingerprint.secChUaHeader?.let { builder.header("Sec-CH-UA", it) }
+                    fingerprint.secChUaMobileHeader?.let { builder.header("Sec-CH-UA-Mobile", it) }
+                    fingerprint.secChUaPlatformHeader?.let { builder.header("Sec-CH-UA-Platform", it) }
 
                     if (normalizedMethod == "GET") {
                         builder.get()

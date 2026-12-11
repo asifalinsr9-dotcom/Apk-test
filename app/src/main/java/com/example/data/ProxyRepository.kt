@@ -25,7 +25,8 @@ data class RunnerSettings(
     val cookiesEnabled: Boolean = false,
     val rawCookies: String = "",
     val trafficSource: TrafficSource = TrafficSource.GOOGLE_SEARCH,
-    val proxyPoolMode: ProxyPoolMode = ProxyPoolMode.ROTATING
+    val proxyPoolMode: ProxyPoolMode = ProxyPoolMode.ROTATING,
+    val savedLicenseKey: String = ""
 )
 
 class ProxyRepository(
@@ -40,6 +41,7 @@ class ProxyRepository(
         val RAW_COOKIES = stringPreferencesKey("raw_cookies")
         val TRAFFIC_SOURCE = stringPreferencesKey("traffic_source")
         val PROXY_POOL_MODE = stringPreferencesKey("proxy_pool_mode")
+        val SAVED_LICENSE_KEY = stringPreferencesKey("saved_license_key")
     }
 
     val allProxies: Flow<List<ProxyEntity>> = proxyDao.observeAllProxies()
@@ -65,7 +67,8 @@ class ProxyRepository(
                 cookiesEnabled = prefs[Keys.COOKIES_ENABLED] ?: false,
                 rawCookies = prefs[Keys.RAW_COOKIES] ?: "",
                 trafficSource = savedSource,
-                proxyPoolMode = savedPoolMode
+                proxyPoolMode = savedPoolMode,
+                savedLicenseKey = prefs[Keys.SAVED_LICENSE_KEY] ?: ""
             )
         }
 
@@ -156,6 +159,12 @@ class ProxyRepository(
     suspend fun saveProxyPoolMode(mode: ProxyPoolMode) {
         context.dataStore.edit { prefs ->
             prefs[Keys.PROXY_POOL_MODE] = mode.name
+        }
+    }
+
+    suspend fun saveLicenseKey(keyCode: String) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.SAVED_LICENSE_KEY] = keyCode
         }
     }
 }

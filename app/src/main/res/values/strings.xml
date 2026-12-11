@@ -3,4 +3,12 @@
     <string name="tab_runner">Runner</string>
     <string name="tab_proxies">Proxies</string>
     <string name="tab_browsers">Browsers</string>
+    <string name="auth_title">ProxyPulse Access</string>
+    <string name="auth_subtitle">Sign in with Google and activate your single-device license key.</string>
+    <string name="sign_in_google">Sign in with Google</string>
+    <string name="license_key_label">License Key</string>
+    <string name="license_key_placeholder">PP-XXXX-XXXX-XXXX</string>
+    <string name="activate_license">Activate &amp; Unlock Device</string>
+    <string name="manage_keys_admin">Key Admin Panel</string>
+    <string name="sign_out">Sign Out</string>
 </resources>

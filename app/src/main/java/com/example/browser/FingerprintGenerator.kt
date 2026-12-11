@@ -23,10 +23,49 @@ data class BrowserFingerprint(
     val webglVendor: String,
     val webglRenderer: String,
     val language: String,
-    val isMobile: Boolean
+    val isMobile: Boolean,
+    val timezone: String = "America/New_York",
+    val timezoneOffsetMinutes: Int = 300,
+    val countryCode: String? = null
 ) {
     val screenSummary: String
         get() = "${screenWidth}x${screenHeight} @${devicePixelRatio}x"
+
+    private val isAppleOrFirefoxUa: Boolean
+        get() = userAgent.contains("iPhone") ||
+            userAgent.contains("iPad") ||
+            userAgent.contains("Firefox/") ||
+            (userAgent.contains("Safari/") && !userAgent.contains("Chrome/") && !userAgent.contains("Chromium/"))
+
+    private val chromeMajorVersion: String?
+        get() = Regex("""Chrome/(\d+)""").find(userAgent)?.groupValues?.getOrNull(1)
+
+    private val edgeMajorVersion: String?
+        get() = Regex("""Edg(?:A|iOS)?/(\d+)""").find(userAgent)?.groupValues?.getOrNull(1)
+
+    private val clientHintPlatformName: String
+        get() = when {
+            userAgent.contains("Android") -> "Android"
+            userAgent.contains("Windows") -> "Windows"
+            userAgent.contains("Macintosh") || userAgent.contains("Mac OS") -> "macOS"
+            else -> "Linux"
+        }
+
+    val secChUaHeader: String?
+        get() {
+            if (isAppleOrFirefoxUa) return null
+            val chromeMajor = chromeMajorVersion ?: return null
+            val edgeMajor = edgeMajorVersion
+            val brand = if (edgeMajor != null) "Microsoft Edge" else "Google Chrome"
+            val ver = edgeMajor ?: chromeMajor
+            return "\"Chromium\";v=\"$chromeMajor\", \"$brand\";v=\"$ver\", \"Not-A.Brand\";v=\"24\""
+        }
+
+    val secChUaMobileHeader: String?
+        get() = if (secChUaHeader != null) (if (isMobile) "?1" else "?0") else null
+
+    val secChUaPlatformHeader: String?
+        get() = if (secChUaHeader != null) "\"$clientHintPlatformName\"" else null
 
     fun buildInjectionScript(
         isolateStorage: Boolean = false,
@@ -41,6 +80,7 @@ data class BrowserFingerprint(
         val escapedDeviceId = escapeJs(deviceId)
         val escapedLang = escapeJs(language)
         val langShort = escapeJs(language.substringBefore('-'))
+        val escapedTz = escapeJs(timezone.ifBlank { "America/New_York" })
         val seedCookiesJson = FingerprintGenerator.cookiesToJsArray(customCookies)
         val cleanReferrer = trafficReferrer?.trim()?.takeIf { it.isNotEmpty() }
         val referrerOverrideJs = if (cleanReferrer != null) {
@@ -105,7 +145,13 @@ data class BrowserFingerprint(
                 });
               };
               applyCookieList($seedCookiesJson);
-              window.__ppInjectCookies = applyCookieList;
+              try {
+                Object.defineProperty(window, '__ppInjectCookies', {
+                  value: applyCookieList,
+                  enumerable: false,
+                  configurable: true
+                });
+              } catch (e) { window.__ppInjectCookies = applyCookieList; }
               const origCookieDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie');
               const nativeCookieGet = origCookieDesc && origCookieDesc.get ? origCookieDesc.get : null;
               const nativeCookieSet = origCookieDesc && origCookieDesc.set ? origCookieDesc.set : null;
@@ -185,18 +231,10 @@ data class BrowserFingerprint(
             ""
         }
 
-        val chromeMajor = Regex("""Chrome/(\d+)""").find(userAgent)?.groupValues?.getOrNull(1)
-        val edgeMajor = Regex("""Edg(?:A|iOS)?/(\d+)""").find(userAgent)?.groupValues?.getOrNull(1)
-        val isAppleOrFirefox = userAgent.contains("iPhone") ||
-            userAgent.contains("iPad") ||
-            userAgent.contains("Firefox/") ||
-            (userAgent.contains("Safari/") && !userAgent.contains("Chrome/") && !userAgent.contains("Chromium/"))
-        val uadPlatform = when {
-            userAgent.contains("Android") -> "Android"
-            userAgent.contains("Windows") -> "Windows"
-            userAgent.contains("Macintosh") || userAgent.contains("Mac OS") -> "macOS"
-            else -> "Linux"
-        }
+        val chromeMajor = chromeMajorVersion
+        val edgeMajor = edgeMajorVersion
+        val isAppleOrFirefox = isAppleOrFirefoxUa
+        val uadPlatform = clientHintPlatformName
         val uaDataSpoofJs = if (isAppleOrFirefox || chromeMajor == null) {
             "def(Navigator.prototype, 'userAgentData', () => undefined);"
         } else {
@@ -240,11 +278,36 @@ data class BrowserFingerprint(
             } catch (e) {}
             """.trimIndent()
         }
+        val chromeWindowJs = if (!isAppleOrFirefox && chromeMajor != null) {
+            """
+            try {
+              if (!window.chrome) {
+                Object.defineProperty(window, 'chrome', {
+                  value: {
+                    app: { isInstalled: false, InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' } },
+                    csi: function() { return { startE: Date.now(), onloadT: Date.now(), pageT: 420, tran: 15 }; },
+                    loadTimes: function() { return { requestTime: Date.now() / 1000, startLoadTime: Date.now() / 1000, finishLoadTime: Date.now() / 1000, wasFetchedViaSpdy: true, npnNegotiatedProtocol: 'h2' }; }
+                  },
+                  enumerable: true,
+                  configurable: true
+                });
+              }
+            } catch (e) {}
+            """.trimIndent()
+        } else {
+            "try { if (window.chrome) { Object.defineProperty(window, 'chrome', { get: () => undefined, configurable: true }); } } catch (e) {}"
+        }
 
         return """
             (function() {
               if (window.__ppFingerprintApplied) return;
-              window.__ppFingerprintApplied = true;
+              try {
+                Object.defineProperty(window, '__ppFingerprintApplied', {
+                  value: true,
+                  enumerable: false,
+                  configurable: true
+                });
+              } catch (e) { window.__ppFingerprintApplied = true; }
               const def = function(obj, prop, getter) {
                 try {
                   Object.defineProperty(obj, prop, {
@@ -424,6 +487,54 @@ data class BrowserFingerprint(
               def(Screen.prototype, 'colorDepth', () => 24);
               def(Screen.prototype, 'pixelDepth', () => 24);
               def(window, 'devicePixelRatio', () => $devicePixelRatio);
+              def(window, 'outerWidth', () => ${if (isMobile) screenWidth else screenWidth});
+              def(window, 'outerHeight', () => ${if (isMobile) screenHeight else screenHeight - 40});
+
+              // Sync Intl timezone & Date offset with proxy exit location
+              try {
+                const origResolvedOptions = Intl.DateTimeFormat.prototype.resolvedOptions;
+                Intl.DateTimeFormat.prototype.resolvedOptions = function() {
+                  const res = origResolvedOptions.apply(this, arguments);
+                  if (res && typeof res === 'object') {
+                    res.timeZone = '$escapedTz';
+                    if (!res.locale) res.locale = '$escapedLang';
+                  }
+                  return res;
+                };
+                Date.prototype.getTimezoneOffset = function() {
+                  return $timezoneOffsetMinutes;
+                };
+              } catch (e) {}
+
+              // Realistic network connection & Chrome/pointer matchMedia consistency
+              try {
+                const rttVal = 35 + (($canvasNoiseSeed % 5) * 10);
+                const dlVal = 6 + ($canvasNoiseSeed % 18);
+                def(Navigator.prototype, 'connection', () => ({
+                  effectiveType: '4g',
+                  rtt: rttVal,
+                  downlink: dlVal,
+                  saveData: false
+                }));
+              } catch (e) {}
+              $chromeWindowJs
+              try {
+                if (window.matchMedia) {
+                  const origMatchMedia = window.matchMedia.bind(window);
+                  window.matchMedia = function(query) {
+                    const q = String(query || '').toLowerCase();
+                    if (q.includes('pointer: coarse') || q.includes('any-pointer: coarse')) {
+                      const m = origMatchMedia(query);
+                      return { matches: $isMobile, media: query, onchange: null, addListener: m.addListener?.bind(m) || function(){}, removeListener: m.removeListener?.bind(m) || function(){}, addEventListener: m.addEventListener?.bind(m) || function(){}, removeEventListener: m.removeEventListener?.bind(m) || function(){}, dispatchEvent: function(){ return false; } };
+                    }
+                    if (q.includes('pointer: fine') || q.includes('any-pointer: fine') || q.includes('hover: hover')) {
+                      const m = origMatchMedia(query);
+                      return { matches: ${!isMobile}, media: query, onchange: null, addListener: m.addListener?.bind(m) || function(){}, removeListener: m.removeListener?.bind(m) || function(){}, addEventListener: m.addEventListener?.bind(m) || function(){}, removeEventListener: m.removeEventListener?.bind(m) || function(){}, dispatchEvent: function(){ return false; } };
+                    }
+                    return origMatchMedia(query);
+                  };
+                }
+              } catch (e) {}
 
               const seed = $canvasNoiseSeed;
               const noise = (i) => ((seed * 9301 + i * 49297 + 233280) % 3) - 1;
@@ -450,6 +561,25 @@ data class BrowserFingerprint(
                   } catch (e) {}
                   return origToDataURL.apply(this, arguments);
                 };
+              } catch (e) {}
+
+              // Subtle per-profile AudioBuffer micro-noise
+              try {
+                if (window.AudioBuffer && AudioBuffer.prototype.getChannelData) {
+                  const origChannelData = AudioBuffer.prototype.getChannelData;
+                  AudioBuffer.prototype.getChannelData = function() {
+                    const arr = origChannelData.apply(this, arguments);
+                    try {
+                      if (arr && arr.length > 16 && !arr.__ppNoised) {
+                        Object.defineProperty(arr, '__ppNoised', { value: true, enumerable: false });
+                        const delta = (((seed % 11) - 5) * 1e-7);
+                        arr[0] = arr[0] + delta;
+                        arr[8] = arr[8] - delta;
+                      }
+                    } catch (e) {}
+                    return arr;
+                  };
+                }
               } catch (e) {}
 
               const patchWebGL = (proto) => {
@@ -481,13 +611,20 @@ data class BrowserFingerprint(
                 }
               } catch (e) {}
 
-              window.__proxyPulseProfile = {
-                deviceId: '$escapedDeviceId',
-                canvasHash: '${escapeJs(canvasHash)}',
-                webglVendor: '$escapedWebglVendor',
-                webglRenderer: '$escapedWebglRenderer',
-                screen: '${screenWidth}x${screenHeight}'
-              };
+              try {
+                Object.defineProperty(window, '__proxyPulseProfile', {
+                  value: {
+                    deviceId: '$escapedDeviceId',
+                    canvasHash: '${escapeJs(canvasHash)}',
+                    webglVendor: '$escapedWebglVendor',
+                    webglRenderer: '$escapedWebglRenderer',
+                    screen: '${screenWidth}x${screenHeight}',
+                    timezone: '$escapedTz'
+                  },
+                  enumerable: false,
+                  configurable: true
+                });
+              } catch (e) {}
             })();
         """.trimIndent()
     }
@@ -763,7 +900,11 @@ object FingerprintGenerator {
     fun generate(
         cycleNumber: Int,
         profileIndex: Int,
-        excludeUserAgent: String? = null
+        excludeUserAgent: String? = null,
+        preferredLanguage: String? = null,
+        timezone: String = "America/New_York",
+        timezoneOffsetMinutes: Int = 300,
+        countryCode: String? = null
     ): BrowserFingerprint {
         val selectedUa = nextUniqueUserAgent(excludeUserAgent)
         val preset = hardwareProfileForUa(selectedUa)
@@ -773,6 +914,7 @@ object FingerprintGenerator {
         val rawUuid = UUID.randomUUID().toString().uppercase().replace("-", "")
         val deviceId = "DEV-${rawUuid.substring(0, 4)}-${rawUuid.substring(4, 8)}-${rawUuid.substring(8, 12)}"
         val canvasHash = "CV-${rawUuid.substring(12, 20)}"
+        val resolvedLang = preferredLanguage?.takeIf { it.isNotBlank() } ?: languages.random()
 
         return BrowserFingerprint(
             profileId = "P${cycleNumber}_${profileIndex}_${rawUuid.substring(0, 6)}",
@@ -791,8 +933,11 @@ object FingerprintGenerator {
             canvasHash = canvasHash,
             webglVendor = gpu.first,
             webglRenderer = gpu.second,
-            language = languages.random(),
-            isMobile = preset.isMobile
+            language = resolvedLang,
+            isMobile = preset.isMobile,
+            timezone = timezone,
+            timezoneOffsetMinutes = timezoneOffsetMinutes,
+            countryCode = countryCode
         )
     }
 

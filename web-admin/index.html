@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ProxyPulse License Admin Dashboard</title>
+  <style>
+    :root {
+      --bg: #0a0e17;
+      --surface: #111827;
+      --elevated: #1a2333;
+      --border: #26334d;
+      --cyan: #22d3ee;
+      --emerald: #10b981;
+      --coral: #f43f5e;
+      --amber: #f59e0b;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; font-family: Inter, system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); min-height: 100vh; }
+    .container { max-width: 1080px; margin: 0 auto; padding: 24px 16px; }
+    .header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 12px; padding: 18px 20px; background: var(--surface); border: 1px solid var(--border);
+      border-radius: 16px; margin-bottom: 20px;
+    }
+    .title { font-size: 20px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+    .badge {
+      background: rgba(34,211,238,.12); color: var(--cyan); border: 1px solid rgba(34,211,238,.35);
+      padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 20px; }
+    .stat {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px;
+    }
+    .stat-label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+    .stat-val { font-size: 26px; font-weight: 700; margin-top: 6px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+      padding: 20px; margin-bottom: 20px;
+    }
+    .form-row { display: grid; grid-template-columns: 1.3fr 1.2fr 0.7fr auto; gap: 10px; align-items: end; }
+    @media (max-width: 720px) { .form-row { grid-template-columns: 1fr; } }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+    input {
+      width: 100%; background: var(--elevated); border: 1px solid var(--border); color: var(--text);
+      padding: 11px 12px; border-radius: 10px; font-size: 14px; outline: none;
+    }
+    input:focus { border-color: var(--cyan); }
+    button {
+      cursor: pointer; border: none; border-radius: 10px; padding: 11px 16px; font-weight: 600; font-size: 13px;
+      transition: opacity .15s ease;
+    }
+    button:hover { opacity: 0.9; }
+    .btn-primary { background: var(--cyan); color: #0a0e17; }
+    .btn-outline { background: transparent; border: 1px solid var(--border); color: var(--text); }
+    .btn-warn { background: rgba(245,158,11,.15); border: 1px solid rgba(245,158,11,.4); color: var(--amber); }
+    .btn-danger { background: rgba(244,63,94,.15); border: 1px solid rgba(244,63,94,.4); color: var(--coral); }
+    .btn-ok { background: rgba(16,185,129,.15); border: 1px solid rgba(16,185,129,.4); color: var(--emerald); }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 12px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 700; }
+    .pill { display: inline-block; padding: 3px 9px; border-radius: 8px; font-size: 11px; font-weight: 700; }
+    .pill-active { background: rgba(16,185,129,.15); color: var(--emerald); }
+    .pill-disabled { background: rgba(244,63,94,.15); color: var(--coral); }
+    .pill-unbound { background: rgba(245,158,11,.15); color: var(--amber); }
+    .actions { display: flex; flex-wrap: wrap; gap: 6px; }
+    .notice {
+      padding: 12px 14px; border-radius: 12px; margin-bottom: 16px; font-size: 13px;
+      background: rgba(34,211,238,.12); border: 1px solid rgba(34,211,238,.35); color: var(--cyan);
+    }
+    .hidden { display: none; }
+    .table-wrap { overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div class="title">
+        <span>ProxyPulse License Dashboard</span>
+        <span class="badge">1-Device Lock</span>
+      </div>
+      <div style="display:flex; align-items:center; gap:10px;">
+        <span id="userEmail" style="font-size:13px; color:var(--muted);">Not signed in</span>
+        <button id="signInBtn" class="btn-primary">Sign in with Google (Admin)</button>
+        <button id="signOutBtn" class="btn-outline hidden">Sign Out</button>
+      </div>
+    </div>
+
+    <div id="statusMsg" class="notice hidden"></div>
+
+    <div id="loginNotice" class="card">
+      <h3 style="margin-top:0;">Admin Sign-In Required</h3>
+      <p style="color:var(--muted); margin-bottom:8px;">
+        Sign in with <strong>asifalinsr9@gmail.com</strong> to create license keys, pause/enable users, set expiry, and reset 1-device locks live.
+      </p>
+      <p style="color:var(--muted); font-size:12px; margin:0;">
+        Hosting tip: Add this dashboard's domain in Firebase Console &rarr; Authentication &rarr; Settings &rarr; Authorized domains before signing in on a live domain.
+      </p>
+    </div>
+
+    <div id="adminArea" class="hidden">
+      <div class="grid">
+        <div class="stat"><div class="stat-label">Total Keys</div><div class="stat-val" id="statTotal">0</div></div>
+        <div class="stat"><div class="stat-label">Active</div><div class="stat-val" style="color:var(--emerald)" id="statActive">0</div></div>
+        <div class="stat"><div class="stat-label">Device Locked</div><div class="stat-val" style="color:var(--cyan)" id="statLocked">0</div></div>
+        <div class="stat"><div class="stat-label">Disabled / Expired</div><div class="stat-val" style="color:var(--coral)" id="statDisabled">0</div></div>
+      </div>
+
+      <div class="card">
+        <h3 style="margin-top:0; margin-bottom:14px;">Create New License Key</h3>
+        <div class="form-row">
+          <div>
+            <label for="labelInput">Customer / Label</label>
+            <input id="labelInput" placeholder="e.g. Client Ali" maxlength="80" />
+          </div>
+          <div>
+            <label for="keyInput">Custom Key (Optional)</label>
+            <input id="keyInput" placeholder="Leave blank for auto PP-XXXX-XXXX-XXXX" />
+          </div>
+          <div>
+            <label for="daysInput">Expiry Days (Blank = Lifetime)</label>
+            <input id="daysInput" type="number" min="1" value="30" />
+          </div>
+          <button id="createBtn" class="btn-primary">Generate Key</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3 style="margin-top:0;">All License Keys</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Key</th>
+                <th>Label</th>
+                <th>Status</th>
+                <th>Bound Device (1 Max)</th>
+                <th>Expiry</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="keysBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import {
+      getFirestore, collection, doc, setDoc, updateDoc, deleteDoc,
+      onSnapshot, serverTimestamp, Timestamp
+    } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    // Pre-configured for this Firebase project & custom Enterprise Firestore database
+    const firebaseConfig = {
+      apiKey: "AIzaSyA5uF2bxbLz98ZiwdfWJ8nJIkhiRv_gEac",
+      authDomain: "gen-lang-client-0200294930.firebaseapp.com",
+      projectId: "gen-lang-client-0200294930",
+      storageBucket: "gen-lang-client-0200294930.firebasestorage.app"
+    };
+    const DATABASE_ID = "ai-studio-android-proxypul-f11642d1-b7ea-4eae-baf0-9fbfdabeafa0";
+
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth(app);
+    const db = getFirestore(app, DATABASE_ID);
+    const provider = new GoogleAuthProvider();
+
+    const signInBtn = document.getElementById("signInBtn");
+    const signOutBtn = document.getElementById("signOutBtn");
+    const userEmailEl = document.getElementById("userEmail");
+    const loginNotice = document.getElementById("loginNotice");
+    const adminArea = document.getElementById("adminArea");
+    const statusMsg = document.getElementById("statusMsg");
+    const keysBody = document.getElementById("keysBody");
+
+    let unsubscribe = null;
+
+    function showNotice(text) {
+      statusMsg.textContent = text;
+      statusMsg.classList.remove("hidden");
+      setTimeout(() => statusMsg.classList.add("hidden"), 4500);
+    }
+
+    function genKey() {
+      const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+      const rnd = (n) => Array.from({ length: n }, () => chars[Math.floor(Math.random() * chars.length)]).join("");
+      return `PP-${rnd(4)}-${rnd(4)}-${rnd(4)}`;
+    }
+
+    signInBtn.onclick = async () => {
+      try {
+        await signInWithPopup(auth, provider);
+      } catch (err) {
+        showNotice("Sign-in error: " + (err.message || err));
+      }
+    };
+
+    signOutBtn.onclick = async () => {
+      if (unsubscribe) { unsubscribe(); unsubscribe = null; }
+      await signOut(auth);
+    };
+
+    document.getElementById("createBtn").onclick = async () => {
+      const label = (document.getElementById("labelInput").value || "Client").trim().slice(0, 80);
+      const rawKey = document.getElementById("keyInput").value.trim().toUpperCase().replace(/\s+/g, "");
+      const keyCode = rawKey || genKey();
+      if (!/^[a-zA-Z0-9_\-]{3,128}$/.test(keyCode)) {
+        showNotice("Invalid key format. Use letters, numbers, and hyphens only.");
+        return;
+      }
+      const daysVal = parseInt(document.getElementById("daysInput").value, 10);
+      const payload = {
+        label,
+        status: "active",
+        boundDeviceId: "",
+        boundDeviceName: "",
+        boundUid: "",
+        boundEmail: "",
+        maxDevices: 1,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      };
+      if (!Number.isNaN(daysVal) && daysVal > 0) {
+        payload.expiresAt = Timestamp.fromDate(new Date(Date.now() + daysVal * 86400000));
+      }
+      try {
+        await setDoc(doc(db, "licenses", keyCode), payload);
+        document.getElementById("labelInput").value = "";
+        document.getElementById("keyInput").value = "";
+        showNotice("Key generated: " + keyCode);
+      } catch (err) {
+        showNotice("Failed to create key: " + (err.message || err));
+      }
+    };
+
+    function renderRows(items) {
+      const now = Date.now();
+      let active = 0, locked = 0, disabled = 0;
+      keysBody.innerHTML = "";
+      items.forEach((item) => {
+        const expMs = item.expiresAt ? item.expiresAt.toDate().getTime() : null;
+        const expired = expMs !== null && expMs <= now;
+        const ok = item.status === "active" && !expired;
+        if (ok) active++; else disabled++;
+        if (item.boundDeviceId) locked++;
+
+        const tr = document.createElement("tr");
+
+        const tdKey = document.createElement("td");
+        tdKey.className = "mono";
+        tdKey.textContent = item.id;
+        tr.appendChild(tdKey);
+
+        const tdLabel = document.createElement("td");
+        tdLabel.textContent = item.label || "-";
+        tr.appendChild(tdLabel);
+
+        const tdStatus = document.createElement("td");
+        const pill = document.createElement("span");
+        pill.className = "pill " + (ok ? "pill-active" : "pill-disabled");
+        pill.textContent = expired ? "EXPIRED" : (item.status === "active" ? "ACTIVE" : "DISABLED");
+        tdStatus.appendChild(pill);
+        tr.appendChild(tdStatus);
+
+        const tdDev = document.createElement("td");
+        if (item.boundDeviceId) {
+          tdDev.innerHTML = `<div>${escapeHtml(item.boundDeviceName || "Device")}</div><div style="font-size:12px;color:var(--muted)">${escapeHtml(item.boundEmail || item.boundDeviceId)}</div>`;
+        } else {
+          const ub = document.createElement("span");
+          ub.className = "pill pill-unbound";
+          ub.textContent = "UNBOUND";
+          tdDev.appendChild(ub);
+        }
+        tr.appendChild(tdDev);
+
+        const tdExp = document.createElement("td");
+        tdExp.textContent = expMs ? new Date(expMs).toLocaleDateString() : "Lifetime";
+        tr.appendChild(tdExp);
+
+        const tdAct = document.createElement("td");
+        const actWrap = document.createElement("div");
+        actWrap.className = "actions";
+
+        const copyBtn = document.createElement("button");
+        copyBtn.className = "btn-outline";
+        copyBtn.textContent = "Copy";
+        copyBtn.onclick = () => { navigator.clipboard.writeText(item.id); showNotice("Copied " + item.id); };
+        actWrap.appendChild(copyBtn);
+
+        const toggleBtn = document.createElement("button");
+        toggleBtn.className = item.status === "active" ? "btn-danger" : "btn-ok";
+        toggleBtn.textContent = item.status === "active" ? "Disable" : "Enable";
+        toggleBtn.onclick = async () => {
+          await updateDoc(doc(db, "licenses", item.id), {
+            status: item.status === "active" ? "disabled" : "active",
+            updatedAt: serverTimestamp()
+          });
+        };
+        actWrap.appendChild(toggleBtn);
+
+        if (item.boundDeviceId) {
+          const resetBtn = document.createElement("button");
+          resetBtn.className = "btn-warn";
+          resetBtn.textContent = "Reset Device";
+          resetBtn.onclick = async () => {
+            await updateDoc(doc(db, "licenses", item.id), {
+              boundDeviceId: "",
+              boundDeviceName: "",
+              boundUid: "",
+              boundEmail: "",
+              updatedAt: serverTimestamp()
+            });
+            showNotice("Device lock cleared for " + item.id);
+          };
+          actWrap.appendChild(resetBtn);
+        }
+
+        const delBtn = document.createElement("button");
+        delBtn.className = "btn-danger";
+        delBtn.textContent = "Delete";
+        delBtn.onclick = async () => {
+          if (confirm("Delete key " + item.id + "?")) {
+            await deleteDoc(doc(db, "licenses", item.id));
+          }
+        };
+        actWrap.appendChild(delBtn);
+
+        tdAct.appendChild(actWrap);
+        tr.appendChild(tdAct);
+        keysBody.appendChild(tr);
+      });
+
+      document.getElementById("statTotal").textContent = String(items.length);
+      document.getElementById("statActive").textContent = String(active);
+      document.getElementById("statLocked").textContent = String(locked);
+      document.getElementById("statDisabled").textContent = String(disabled);
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    onAuthStateChanged(auth, (user) => {
+      if (unsubscribe) { unsubscribe(); unsubscribe = null; }
+      if (!user) {
+        userEmailEl.textContent = "Not signed in";
+        signInBtn.classList.remove("hidden");
+        signOutBtn.classList.add("hidden");
+        loginNotice.classList.remove("hidden");
+        adminArea.classList.add("hidden");
+        return;
+      }
+      userEmailEl.textContent = user.email || user.uid;
+      signInBtn.classList.add("hidden");
+      signOutBtn.classList.remove("hidden");
+      loginNotice.classList.add("hidden");
+      adminArea.classList.remove("hidden");
+
+      unsubscribe = onSnapshot(
+        collection(db, "licenses"),
+        (snap) => {
+          const list = snap.docs
+            .map((d) => ({ id: d.id, ...d.data() }))
+            .sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+          renderRows(list);
+        },
+        (err) => {
+          showNotice("Firestore error (make sure you signed in as Admin): " + (err.message || err));
+        }
+      );
+    });
+  </script>
+</body>
+</html>

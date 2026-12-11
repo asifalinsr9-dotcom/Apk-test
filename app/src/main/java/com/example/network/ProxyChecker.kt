@@ -17,11 +17,48 @@ import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
+import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
+data class IpGeoInfo(
+    val ip: String,
+    val countryCode: String,
+    val timezone: String,
+    val isp: String,
+    val isHosting: Boolean
+) {
+    val timezoneOffsetMinutes: Int
+        get() {
+            val tz = TimeZone.getTimeZone(timezone)
+            // JS Date.getTimezoneOffset() returns UTC - local in minutes (e.g. UTC-5 => +300)
+            return -tz.getOffset(System.currentTimeMillis()) / 60000
+        }
+
+    val summaryBadge: String
+        get() = buildString {
+            if (countryCode.isNotBlank()) append(countryCode)
+            if (timezone.isNotBlank()) {
+                if (isNotEmpty()) append(" • ")
+                append(timezone.substringAfter('/'))
+            }
+            if (isHosting) {
+                if (isNotEmpty()) append(" • ")
+                append("Datacenter")
+            }
+        }
+}
+
 object ProxyChecker {
+    private val geoCache = ConcurrentHashMap<String, IpGeoInfo>()
+    private val geoClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(4000L, TimeUnit.MILLISECONDS)
+            .readTimeout(4500L, TimeUnit.MILLISECONDS)
+            .build()
+    }
     private const val CHECK_HOST = "api.ipify.org"
     private const val CHECK_PORT = 443
     private const val TIMEOUT_MS = 6000
@@ -83,6 +120,137 @@ object ProxyChecker {
             null
         } finally {
             runCatching { client.connectionPool.evictAll() }
+        }
+    }
+
+    suspend fun lookupIpGeo(ip: String): IpGeoInfo? = withContext(Dispatchers.IO) {
+        val cleanIp = ip.trim()
+        if (!isValidPublicExitIp(cleanIp)) return@withContext null
+        geoCache[cleanIp]?.let { return@withContext it }
+
+        val urls = listOf(
+            "https://ipwho.is/$cleanIp",
+            "https://ipapi.co/$cleanIp/json/"
+        )
+        for (url in urls) {
+            try {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+                    .header("Accept", "application/json")
+                    .build()
+                geoClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val body = resp.body?.string().orEmpty()
+                        val parsed = parseIpGeoJson(cleanIp, body)
+                        if (parsed != null) {
+                            geoCache[cleanIp] = parsed
+                            return@withContext parsed
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                // try fallback endpoint
+            }
+        }
+        null
+    }
+
+    internal fun parseIpGeoJson(ip: String, rawJson: String): IpGeoInfo? {
+        val trimmed = rawJson.trim()
+        if (!trimmed.startsWith("{")) return null
+
+        val successFalse = Regex(""""success"\s*:\s*false\b""").containsMatchIn(trimmed)
+        if (successFalse) return null
+
+        fun extractJsonString(key: String): String {
+            return Regex(""""$key"\s*:\s*"((?:\\.|[^"\\])*)"""")
+                .find(trimmed)
+                ?.groupValues
+                ?.getOrNull(1)
+                ?.replace("\\/", "/")
+                ?.replace("\\\"", "\"")
+                ?.trim()
+                .orEmpty()
+        }
+
+        val country = extractJsonString("country_code")
+            .ifBlank { extractJsonString("countryCode") }
+            .uppercase()
+
+        // ipwho.is nests "timezone": { "id": "Europe/London", ... }, while ipapi.co uses "timezone": "Europe/London"
+        val nestedTz = Regex(""""timezone"\s*:\s*\{[^}]*"id"\s*:\s*"([^"]+)"""")
+            .find(trimmed)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.replace("\\/", "/")
+            ?.trim()
+            .orEmpty()
+        val flatTz = extractJsonString("timezone")
+        val timezone = nestedTz.ifBlank { flatTz }.ifBlank { defaultTimezoneForCountry(country) }
+
+        val isp = extractJsonString("isp")
+            .ifBlank { extractJsonString("org") }
+        val typeStr = extractJsonString("type").lowercase()
+        val ispLower = isp.lowercase()
+        val hostingFlag = Regex(""""hosting"\s*:\s*true\b""").containsMatchIn(trimmed)
+        val hostingKeywords = listOf(
+            "amazon", "aws", "google cloud", "microsoft", "azure", "digitalocean",
+            "linode", "akamai", "vultr", "hetzner", "ovh", "contabo", "oracle",
+            "m247", "leaseweb", "datacamp", "choopa", "hostinger", "datacenter", "hosting"
+        )
+        val isHosting = hostingFlag ||
+            typeStr == "hosting" ||
+            hostingKeywords.any { ispLower.contains(it) }
+
+        if (country.isBlank() && nestedTz.isBlank() && flatTz.isBlank()) return null
+        return IpGeoInfo(
+            ip = ip,
+            countryCode = country.ifBlank { "US" },
+            timezone = timezone.ifBlank { "America/New_York" },
+            isp = isp,
+            isHosting = isHosting
+        )
+    }
+
+    internal fun defaultTimezoneForCountry(countryCode: String): String {
+        return when (countryCode.trim().uppercase()) {
+            "US" -> "America/New_York"
+            "CA" -> "America/Toronto"
+            "GB", "UK" -> "Europe/London"
+            "AU" -> "Australia/Sydney"
+            "DE" -> "Europe/Berlin"
+            "FR" -> "Europe/Paris"
+            "NL" -> "Europe/Amsterdam"
+            "ES" -> "Europe/Madrid"
+            "IT" -> "Europe/Rome"
+            "IN" -> "Asia/Kolkata"
+            "PK" -> "Asia/Karachi"
+            "AE" -> "Asia/Dubai"
+            "SG" -> "Asia/Singapore"
+            "JP" -> "Asia/Tokyo"
+            "BR" -> "America/Sao_Paulo"
+            else -> "America/New_York"
+        }
+    }
+
+    internal fun localeForCountryCode(countryCode: String?): String {
+        return when (countryCode?.trim()?.uppercase()) {
+            "US" -> "en-US"
+            "GB", "UK" -> "en-GB"
+            "CA" -> "en-CA"
+            "AU" -> "en-AU"
+            "NZ" -> "en-NZ"
+            "IE" -> "en-IE"
+            "DE" -> "de-DE"
+            "FR" -> "fr-FR"
+            "NL" -> "nl-NL"
+            "ES" -> "es-ES"
+            "IT" -> "it-IT"
+            "IN" -> "en-IN"
+            "SG" -> "en-SG"
+            "BR" -> "pt-BR"
+            else -> "en-US"
         }
     }
 

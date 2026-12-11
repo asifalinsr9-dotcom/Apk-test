@@ -1,0 +1,150 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        ('email' in request.auth.token &&
+         'email_verified' in request.auth.token &&
+         request.auth.token.email == 'asifalinsr9@gmail.com' &&
+         request.auth.token.email_verified == true) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidLicense(data) {
+      return data.label is string && data.label.size() >= 1 && data.label.size() <= 80 &&
+             data.status in ['active', 'disabled'] &&
+             data.boundDeviceId is string && data.boundDeviceId.size() <= 128 &&
+             data.boundDeviceName is string && data.boundDeviceName.size() <= 120 &&
+             data.boundUid is string && data.boundUid.size() <= 128 &&
+             data.boundEmail is string && data.boundEmail.size() <= 120 &&
+             data.maxDevices is int && data.maxDevices == 1 &&
+             (!('expiresAt' in data) || data.expiresAt == null || data.expiresAt is timestamp) &&
+             (!('lastSeenAt' in data) || data.lastSeenAt == null ||
+              (data.lastSeenAt is timestamp && data.lastSeenAt <= request.time)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidAdminAccount(data) {
+      return data.email is string && data.email.size() >= 3 && data.email.size() <= 120 &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && isValidId(adminUid) && (request.auth.uid == adminUid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin() &&
+                       isValidId(adminUid) &&
+                       incoming().keys().hasAll(['email', 'createdAt']) &&
+                       incoming().keys().hasOnly(['email', 'createdAt']) &&
+                       isValidAdminAccount(incoming());
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(adminUid);
+    }
+
+    match /licenses/{licenseId} {
+      // Allow single-key lookup only if admin, doc does not exist (clean invalid-key UX),
+      // key is still unbound (so valid key holder can activate), or caller owns the bound key.
+      allow get: if isSignedIn() && isValidId(licenseId) && (
+        isAdmin() ||
+        resource == null ||
+        existing().boundUid == '' ||
+        existing().boundUid == request.auth.uid
+      );
+
+      // Only admins can enumerate all license keys
+      allow list: if isAdmin();
+
+      // Only admins can create or delete license keys
+      allow create: if isAdmin() &&
+                       isValidId(licenseId) &&
+                       incoming().keys().hasAll([
+                         'label', 'status', 'boundDeviceId', 'boundDeviceName',
+                         'boundUid', 'boundEmail', 'maxDevices', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'label', 'status', 'boundDeviceId', 'boundDeviceName',
+                         'boundUid', 'boundEmail', 'maxDevices', 'expiresAt',
+                         'lastSeenAt', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidLicense(incoming());
+
+      allow delete: if isAdmin() && isValidId(licenseId);
+
+      allow update: if isSignedIn() &&
+                       isValidId(licenseId) &&
+                       isValidLicense(incoming()) && (
+        // Action 1: Admin full management (reset device lock, enable/disable, rename, extend expiry)
+        (
+          isAdmin() &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'label', 'status', 'boundDeviceId', 'boundDeviceName',
+            'boundUid', 'boundEmail', 'maxDevices', 'expiresAt',
+            'lastSeenAt', 'updatedAt'
+          ])
+        ) ||
+        // Action 2: First-time single-device binding on an active, unbound, unexpired key
+        (
+          existing().status == 'active' &&
+          existing().boundDeviceId == '' &&
+          existing().boundUid == '' &&
+          (!('expiresAt' in existing()) || existing().expiresAt == null || existing().expiresAt > request.time) &&
+          incoming().status == existing().status &&
+          incoming().label == existing().label &&
+          incoming().maxDevices == existing().maxDevices &&
+          incoming().createdAt == existing().createdAt &&
+          ((!('expiresAt' in existing()) && !('expiresAt' in incoming())) ||
+           (('expiresAt' in existing()) && ('expiresAt' in incoming()) && incoming().expiresAt == existing().expiresAt)) &&
+          incoming().boundDeviceId.size() >= 6 &&
+          incoming().boundDeviceName.size() >= 1 &&
+          incoming().boundUid == request.auth.uid &&
+          incoming().lastSeenAt is timestamp &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'boundDeviceId', 'boundDeviceName', 'boundUid', 'boundEmail', 'lastSeenAt', 'updatedAt'
+          ])
+        ) ||
+        // Action 3: Verification / heartbeat by the already-bound device & account (cannot alter device lock)
+        (
+          existing().status == 'active' &&
+          existing().boundDeviceId != '' &&
+          existing().boundUid == request.auth.uid &&
+          (!('expiresAt' in existing()) || existing().expiresAt == null || existing().expiresAt > request.time) &&
+          incoming().status == existing().status &&
+          incoming().label == existing().label &&
+          incoming().maxDevices == existing().maxDevices &&
+          incoming().boundDeviceId == existing().boundDeviceId &&
+          incoming().boundDeviceName == existing().boundDeviceName &&
+          incoming().boundUid == existing().boundUid &&
+          incoming().boundEmail == existing().boundEmail &&
+          incoming().createdAt == existing().createdAt &&
+          ((!('expiresAt' in existing()) && !('expiresAt' in incoming())) ||
+           (('expiresAt' in existing()) && ('expiresAt' in incoming()) && incoming().expiresAt == existing().expiresAt)) &&
+          incoming().lastSeenAt is timestamp &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['lastSeenAt', 'updatedAt'])
+        )
+      );
+    }
+  }
+}

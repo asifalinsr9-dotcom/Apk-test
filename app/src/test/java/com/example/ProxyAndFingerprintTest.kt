@@ -353,4 +353,63 @@ class ProxyAndFingerprintTest {
             runCatching { targetServer.close() }
         }
     }
+
+    @Test
+    fun ipGeoParser_and_fingerprintHardening_alignTimezoneLocaleAndClientHints() {
+        val residentialJson = """
+            {
+              "success": true,
+              "country_code": "GB",
+              "timezone": { "id": "Europe/London" },
+              "connection": { "isp": "British Telecommunications PLC" },
+              "type": "isp"
+            }
+        """.trimIndent()
+        val resGeo = com.example.network.ProxyChecker.parseIpGeoJson("81.149.10.2", residentialJson)
+        assertTrue(resGeo != null)
+        assertEquals("GB", resGeo!!.countryCode)
+        assertEquals("Europe/London", resGeo.timezone)
+        assertEquals(false, resGeo.isHosting)
+        assertEquals("en-GB", com.example.network.ProxyChecker.localeForCountryCode(resGeo.countryCode))
+
+        val datacenterJson = """
+            {
+              "success": true,
+              "country_code": "DE",
+              "timezone": { "id": "Europe/Berlin" },
+              "connection": { "isp": "Hetzner Online GmbH" }
+            }
+        """.trimIndent()
+        val dcGeo = com.example.network.ProxyChecker.parseIpGeoJson("95.216.10.2", datacenterJson)
+        assertTrue(dcGeo != null)
+        assertEquals(true, dcGeo!!.isHosting)
+        assertEquals("de-DE", com.example.network.ProxyChecker.localeForCountryCode(dcGeo.countryCode))
+
+        val chromeFp = FingerprintGenerator.generate(
+            cycleNumber = 1,
+            profileIndex = 1,
+            preferredLanguage = "en-GB",
+            timezone = "Europe/London",
+            timezoneOffsetMinutes = 0,
+            countryCode = "GB"
+        ).copy(
+            userAgent = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+            isMobile = true
+        )
+        assertEquals("\"Chromium\";v=\"131\", \"Google Chrome\";v=\"131\", \"Not-A.Brand\";v=\"24\"", chromeFp.secChUaHeader)
+        assertEquals("?1", chromeFp.secChUaMobileHeader)
+        assertEquals("\"Android\"", chromeFp.secChUaPlatformHeader)
+
+        val js = chromeFp.buildInjectionScript(isolateStorage = true)
+        assertTrue(js.contains("Europe/London"))
+        assertTrue(js.contains("getTimezoneOffset"))
+        assertTrue(js.contains("AudioBuffer"))
+        assertTrue(js.contains("matchMedia"))
+
+        val safariFp = chromeFp.copy(
+            userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+        )
+        assertEquals(null, safariFp.secChUaHeader)
+        assertEquals(null, safariFp.secChUaPlatformHeader)
+    }
 }
