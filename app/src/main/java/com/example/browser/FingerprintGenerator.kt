@@ -88,14 +88,33 @@ data class BrowserFingerprint(
               };
               applyCookieList($seedCookiesJson);
               window.__ppInjectCookies = applyCookieList;
+              const origCookieDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie');
+              const nativeCookieGet = origCookieDesc && origCookieDesc.get ? origCookieDesc.get : null;
+              const nativeCookieSet = origCookieDesc && origCookieDesc.set ? origCookieDesc.set : null;
               Object.defineProperty(Document.prototype, 'cookie', {
                 get: function() {
+                  const merged = new Map();
+                  try {
+                    const nativeRaw = nativeCookieGet ? String(nativeCookieGet.call(this) || '') : '';
+                    if (nativeRaw) {
+                      nativeRaw.split(';').forEach(part => {
+                        const eq = part.indexOf('=');
+                        if (eq > 0) {
+                          merged.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
+                        }
+                      });
+                    }
+                  } catch (e) {}
+                  cookieStore.forEach((v, k) => merged.set(k, v));
                   const pairs = [];
-                  cookieStore.forEach((v, k) => pairs.push(k + '=' + v));
+                  merged.forEach((v, k) => pairs.push(k + '=' + v));
                   return pairs.join('; ');
                 },
                 set: function(raw) {
                   if (!raw) return;
+                  try {
+                    if (nativeCookieSet) nativeCookieSet.call(this, raw);
+                  } catch (e) {}
                   const first = String(raw).split(';')[0];
                   const eq = first.indexOf('=');
                   if (eq > 0) {
@@ -174,9 +193,14 @@ data class BrowserFingerprint(
                     const u = new URL(String(rawUrl || ''), window.location.href);
                     const h = u.hostname.toLowerCase();
                     const p = u.pathname.toLowerCase();
+                    if (h.indexOf('doubleclick.net') !== -1 ||
+                        h.indexOf('googlesyndication.com') !== -1 ||
+                        h.indexOf('googleadservices.com') !== -1 ||
+                        h.indexOf('adservice.google') !== -1) {
+                      return false;
+                    }
                     if (h.indexOf('google-analytics.com') !== -1 ||
                         h.indexOf('analytics.google.com') !== -1 ||
-                        h.indexOf('doubleclick.net') !== -1 ||
                         h.indexOf('mc.yandex.ru') !== -1 ||
                         h.indexOf('clarity.ms') !== -1 ||
                         h.indexOf('bat.bing.com') !== -1 ||
@@ -237,6 +261,7 @@ data class BrowserFingerprint(
                   XMLHttpRequest.prototype.send = function(body) {
                     try {
                       if (window.__ppAnalyticsBridge && window.__ppAnalyticsBridge.sendBeacon &&
+                          this.__ppMethod === 'POST' &&
                           this.__ppUrl && isAnalyticsUrl(this.__ppUrl)) {
                         const abs = new URL(this.__ppUrl, window.location.href).href;
                         window.__ppAnalyticsBridge.sendBeacon(abs, serializeBody(body), 'text/plain;charset=UTF-8');
@@ -269,9 +294,11 @@ data class BrowserFingerprint(
                 const origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
                 CanvasRenderingContext2D.prototype.getImageData = function(sx, sy, sw, sh) {
                   const img = origGetImageData.apply(this, arguments);
-                  for (let i = 0; i < img.data.length && i < 120; i += 16) {
-                    img.data[i] = Math.max(0, Math.min(255, img.data[i] + noise(i)));
-                  }
+                  try {
+                    for (let i = 0; i < img.data.length && i < 120; i += 16) {
+                      img.data[i] = Math.max(0, Math.min(255, img.data[i] + noise(i)));
+                    }
+                  } catch (e) {}
                   return img;
                 };
                 const origToDataURL = HTMLCanvasElement.prototype.toDataURL;

@@ -319,7 +319,8 @@ private fun BrowserProfileCard(
                                     append(if (profile.articleOpened) "Article Open • " else "Article Mode • ")
                                 }
                                 append(profile.assignedProxy?.let {
-                                    "${it.protocolEnum.label} ${it.endpointDisplay}"
+                                    val userHint = if (it.username.isNotBlank()) " (${it.username.take(14)})" else ""
+                                    "${it.protocolEnum.label} ${it.endpointDisplay}$userHint"
                                 } ?: "Direct")
                             },
                             style = MaterialTheme.typography.labelSmall,

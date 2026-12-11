@@ -77,7 +77,9 @@ import com.example.R
 import com.example.browser.BrowserPhase
 import com.example.browser.RunnerSessionState
 import com.example.data.CookieParser
+import com.example.data.ProxyCategory
 import com.example.data.ProxyEntity
+import com.example.data.ProxyPoolMode
 import com.example.data.ProxyStatus
 import com.example.data.RunnerSettings
 import com.example.data.TrafficSource
@@ -108,6 +110,7 @@ fun RunnerDashboardScreen(
     requestsRouted: Long,
     onUrlChange: (String) -> Unit,
     onTrafficSourceSelect: (TrafficSource) -> Unit,
+    onProxyPoolModeSelect: (ProxyPoolMode) -> Unit,
     onProfileCountSelect: (Int) -> Unit,
     onDirectFallbackChange: (Boolean) -> Unit,
     onCookiesToggle: (Boolean) -> Unit,
@@ -125,7 +128,18 @@ fun RunnerDashboardScreen(
     var showCookiesDialog by remember { mutableStateOf(false) }
     var trafficSourceExpanded by remember { mutableStateOf(false) }
 
-    val liveProxies = remember(proxies) { proxies.filter { it.statusEnum == ProxyStatus.LIVE } }
+    val rotatingPool = remember(proxies) {
+        proxies.filter { it.categoryEnum == ProxyCategory.ROTATING && !it.isUsed }
+    }
+    val singlePool = remember(proxies) {
+        proxies.filter { it.categoryEnum == ProxyCategory.SINGLE && !it.isUsed }
+    }
+    val usedCount = remember(proxies) { proxies.count { it.isUsed } }
+    val rotatingLive = remember(rotatingPool) { rotatingPool.filter { it.statusEnum == ProxyStatus.LIVE } }
+    val singleLive = remember(singlePool) { singlePool.filter { it.statusEnum == ProxyStatus.LIVE } }
+    val liveProxies = if (settings.proxyPoolMode == ProxyPoolMode.ROTATING) rotatingLive else singleLive
+    val activePoolTotalCount = if (settings.proxyPoolMode == ProxyPoolMode.ROTATING) rotatingPool.size else singlePool.size
+
     val scrollingCount = remember(sessionState.profiles) {
         sessionState.profiles.count { it.phase == BrowserPhase.SCROLLING || it.phase == BrowserPhase.PAUSED }
     }
@@ -219,7 +233,7 @@ fun RunnerDashboardScreen(
                                 text = if (sessionState.isRunning) {
                                     "${sessionState.profiles.size} Active • $waitingCount Waiting • $scrollingCount Scrolling"
                                 } else {
-                                    "${liveProxies.size} Live Proxies • ${settings.profileCount} Browser Slots"
+                                    "${liveProxies.size} ${settings.proxyPoolMode.label} Live • ${settings.profileCount} Browser Slots"
                                 },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = ElectricCyan
@@ -251,9 +265,15 @@ fun RunnerDashboardScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 TelemetryMetricCard(
-                    title = "Live Proxies",
-                    value = "${liveProxies.size}/${proxies.size}",
-                    subtitle = if (liveProxies.isEmpty()) "Tap to add" else "HTTP/HTTPS/SOCKS5",
+                    title = if (settings.proxyPoolMode == ProxyPoolMode.ROTATING) "Rotating Live" else "Single Unused",
+                    value = "${liveProxies.size}/$activePoolTotalCount",
+                    subtitle = if (settings.proxyPoolMode == ProxyPoolMode.SINGLE) {
+                        "$usedCount Used & Locked"
+                    } else if (liveProxies.isEmpty()) {
+                        "Tap to add"
+                    } else {
+                        "Reusable Gateway"
+                    },
                     accentColor = if (liveProxies.isNotEmpty()) EmeraldLive else AmberPulse,
                     modifier = Modifier
                         .weight(1f)
@@ -270,6 +290,93 @@ fun RunnerDashboardScreen(
                     accentColor = VioletNode,
                     modifier = Modifier.weight(1f)
                 )
+            }
+        }
+
+        // Proxy Pool Mode Selector (Rotating vs Single 1x Use)
+        item {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Proxy Pool Mode",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Manage Pools",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = ElectricCyan,
+                            modifier = Modifier.clickable { onNavigateToProxies() }
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = if (settings.proxyPoolMode == ProxyPoolMode.ROTATING) {
+                            "Rotating mode keeps reusing your rotating gateway proxies across every browser & rotation."
+                        } else {
+                            "Single mode uses each proxy 1 time only — moves used proxies to Used, and auto-closes extra browsers when Single proxies finish."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        ProxyPoolMode.entries.forEach { mode ->
+                            val selected = settings.proxyPoolMode == mode
+                            val countText = if (mode == ProxyPoolMode.ROTATING) {
+                                "${rotatingLive.size} Live"
+                            } else {
+                                "${singleLive.size} Unused • $usedCount Used"
+                            }
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable(enabled = !sessionState.isRunning) {
+                                        onProxyPoolModeSelect(mode)
+                                    }
+                                    .testTag("pool_mode_${mode.name.lowercase()}"),
+                                color = if (selected) ElectricCyanContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(
+                                    width = if (selected) 1.5.dp else 1.dp,
+                                    color = if (selected) ElectricCyan else MaterialTheme.colorScheme.outline
+                                )
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = mode.label,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = if (selected) ElectricCyan else MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = countText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (selected) ElectricCyan else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -597,7 +704,9 @@ fun RunnerDashboardScreen(
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = if (liveProxies.isNotEmpty()) {
+                                    text = if (settings.proxyPoolMode == ProxyPoolMode.SINGLE && liveProxies.isNotEmpty()) {
+                                        "Single mode closes extra browsers instead of using device IP"
+                                    } else if (liveProxies.isNotEmpty()) {
                                         "Using ${liveProxies.size} verified proxies automatically"
                                     } else {
                                         "Allows running browsers without live proxies"

@@ -8,8 +8,10 @@ import com.example.browser.BrowserSessionManager
 import com.example.browser.RunnerSessionState
 import com.example.data.AppDatabase
 import com.example.data.CookieParser
+import com.example.data.ProxyCategory
 import com.example.data.ProxyEntity
 import com.example.data.ProxyParser
+import com.example.data.ProxyPoolMode
 import com.example.data.ProxyProtocol
 import com.example.data.ProxyRepository
 import com.example.data.ProxyStatus
@@ -18,8 +20,10 @@ import com.example.data.TrafficSource
 import com.example.data.UrlParser
 import com.example.network.LocalProxyServer
 import com.example.network.ProxyChecker
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -28,6 +32,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -55,6 +61,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiMessage = MutableStateFlow<String?>(null)
     val uiMessage: StateFlow<String?> = _uiMessage.asStateFlow()
 
+    private val pendingSingleChecks = AtomicInteger(0)
+    private val pendingLockedSingleIds = ConcurrentHashMap.newKeySet<Long>()
+    private val pendingLockedSingleKeys = ConcurrentHashMap.newKeySet<String>()
+    private var startAutomationJob: Job? = null
+
     fun clearMessage() {
         _uiMessage.value = null
     }
@@ -81,6 +92,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectTrafficSource(source: TrafficSource) {
         viewModelScope.launch {
             repository.saveTrafficSource(source)
+        }
+    }
+
+    fun selectProxyPoolMode(mode: ProxyPoolMode) {
+        viewModelScope.launch {
+            repository.saveProxyPoolMode(mode)
         }
     }
 
@@ -127,7 +144,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         portText: String,
         protocol: ProxyProtocol,
         username: String,
-        password: String
+        password: String,
+        category: ProxyCategory = ProxyCategory.SINGLE
     ) {
         val cleanHost = host.trim()
         val port = portText.trim().toIntOrNull()
@@ -137,41 +155,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
+            val targetMode = if (category == ProxyCategory.SINGLE) {
+                ProxyPoolMode.SINGLE
+            } else {
+                ProxyPoolMode.ROTATING
+            }
+            repository.saveProxyPoolMode(targetMode)
+
             val entity = ProxyEntity(
                 host = cleanHost,
                 port = port,
                 protocol = protocol.name,
                 username = username.trim(),
                 password = password.trim(),
-                status = ProxyStatus.CHECKING.name
+                status = ProxyStatus.CHECKING.name,
+                category = category.name,
+                isUsed = false
             )
-            val newId = repository.addProxy(entity)
-            val saved = entity.copy(id = newId)
-            val result = ProxyChecker.checkProxy(saved)
-            repository.updateCheckResult(newId, result)
-            _uiMessage.value = if (result.isLive) {
-                "Proxy $cleanHost:$port is LIVE (${result.latencyMs}ms)"
-            } else {
-                "Proxy $cleanHost:$port is DEAD (${result.error ?: "unreachable"})"
+            pendingSingleChecks.incrementAndGet()
+            try {
+                val newId = repository.addProxy(entity)
+                val saved = entity.copy(id = newId)
+                val result = ProxyChecker.checkProxy(saved)
+                repository.updateCheckResult(newId, result)
+                _uiMessage.value = if (result.isLive) {
+                    "${category.label} $cleanHost:$port is LIVE (${result.latencyMs}ms)"
+                } else {
+                    "${category.label} $cleanHost:$port is DEAD (${result.error ?: "unreachable"})"
+                }
+            } finally {
+                pendingSingleChecks.decrementAndGet()
             }
         }
     }
 
-    fun addBulkProxies(rawLines: String, defaultProtocol: ProxyProtocol) {
-        val parsed = ProxyParser.parseLines(rawLines, defaultProtocol)
+    fun addBulkProxies(
+        rawLines: String,
+        defaultProtocol: ProxyProtocol,
+        category: ProxyCategory = ProxyCategory.SINGLE
+    ) {
+        val parsed = ProxyParser.parseLines(rawLines, defaultProtocol, category)
         if (parsed.isEmpty()) {
             _uiMessage.value = "No valid proxies found. Use host:port or protocol://user:pass@host:port"
             return
         }
 
         viewModelScope.launch {
+            val targetMode = if (category == ProxyCategory.SINGLE) {
+                ProxyPoolMode.SINGLE
+            } else {
+                ProxyPoolMode.ROTATING
+            }
+            repository.saveProxyPoolMode(targetMode)
             repository.addProxies(parsed)
-            _uiMessage.value = "Added ${parsed.size} proxies. Checking live status..."
-            checkAllProxies()
+            _uiMessage.value = "Added ${parsed.size} ${category.label} entries (Runner switched to ${targetMode.label}). Checking live status..."
+            checkAllProxies(category)
         }
     }
 
     fun checkProxy(proxy: ProxyEntity) {
+        if (proxy.isUsed) {
+            _uiMessage.value = "Used Single Proxies are locked and cannot be reused."
+            return
+        }
         viewModelScope.launch {
             repository.markChecking(proxy.id)
             val result = ProxyChecker.checkProxy(proxy)
@@ -179,19 +225,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun checkAllProxies() {
+    fun checkAllProxies(category: ProxyCategory? = null) {
         if (_isCheckingAll.value) return
         viewModelScope.launch {
             _isCheckingAll.value = true
             try {
-                val all = repository.getAllProxiesSnapshot()
-                if (all.isEmpty()) {
-                    _uiMessage.value = "Add at least one proxy first."
+                val targets = if (category != null) {
+                    repository.getUnusedProxiesByCategory(category)
+                } else {
+                    repository.getAllProxiesSnapshot().filter { !it.isUsed }
+                }
+                if (targets.isEmpty()) {
+                    _uiMessage.value = if (category != null) {
+                        "No ${category.label} entries to check."
+                    } else {
+                        "Add at least one proxy first."
+                    }
                     return@launch
                 }
                 val semaphore = Semaphore(6)
-                all.forEach { repository.markChecking(it.id) }
-                val results = all.map { proxy ->
+                targets.forEach { repository.markChecking(it.id) }
+                val results = targets.map { proxy ->
                     async {
                         semaphore.withPermit {
                             val res = ProxyChecker.checkProxy(proxy)
@@ -201,7 +255,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }.awaitAll()
                 val liveCount = results.count { it }
-                _uiMessage.value = "Check complete: $liveCount/${all.size} proxies LIVE"
+                val label = category?.label ?: "Proxy"
+                _uiMessage.value = "Check complete: $liveCount/${targets.size} $label LIVE"
             } finally {
                 _isCheckingAll.value = false
             }
@@ -214,10 +269,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun clearDeadProxies() {
+    fun clearDeadProxies(category: ProxyCategory? = null) {
         viewModelScope.launch {
-            repository.deleteDeadProxies()
-            _uiMessage.value = "Removed all dead proxies."
+            if (category != null) {
+                repository.deleteDeadProxiesByCategory(category)
+                _uiMessage.value = "Removed dead ${category.label} entries."
+            } else {
+                repository.deleteDeadProxies()
+                _uiMessage.value = "Removed all dead proxies."
+            }
+        }
+    }
+
+    fun clearUsedProxies() {
+        viewModelScope.launch {
+            repository.deleteUsedProxies()
+            pendingLockedSingleIds.clear()
+            pendingLockedSingleKeys.clear()
+            _uiMessage.value = "Cleared all used single proxies."
         }
     }
 
@@ -230,34 +299,95 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startAutomation() {
-        val currentSettings = settings.value
-        val parsedUrls = UrlParser.parseLinks(currentSettings.targetUrl)
+        val initialSettings = settings.value
+        val parsedUrls = UrlParser.parseLinks(initialSettings.targetUrl)
         if (parsedUrls.isEmpty()) {
             _uiMessage.value = "Please enter at least one valid target link first."
             return
         }
-        val liveList = proxies.value.filter { it.statusEnum == ProxyStatus.LIVE }
-        if (liveList.isEmpty() && !currentSettings.allowDirectFallback) {
-            _uiMessage.value = "No LIVE proxies found. Verify a proxy or enable Direct Fallback."
-            return
-        }
 
-        val customCookies = if (currentSettings.cookiesEnabled) {
-            CookieParser.parse(currentSettings.rawCookies)
-        } else {
-            emptyList()
-        }
+        startAutomationJob?.cancel()
+        startAutomationJob = viewModelScope.launch {
+            // Wait briefly if newly added proxies are still finishing live check
+            var waitSteps = 0
+            while (
+                waitSteps < 80 &&
+                (_isCheckingAll.value ||
+                    pendingSingleChecks.get() > 0 ||
+                    proxies.value.any { !it.isUsed && it.statusEnum == ProxyStatus.CHECKING })
+            ) {
+                if (waitSteps == 3) {
+                    _uiMessage.value = "Waiting for proxy live checks to finish before starting..."
+                }
+                delay(150L)
+                waitSteps++
+            }
 
-        browserManager.startAutomation(
-            targetUrls = parsedUrls,
-            profileCount = currentSettings.profileCount,
-            liveProxies = liveList,
-            customCookies = customCookies,
-            trafficSource = currentSettings.trafficSource
-        )
+            val currentSettings = settings.value
+            val allProxies = proxies.value
+            val rotatingLive = allProxies.filter {
+                it.categoryEnum == ProxyCategory.ROTATING &&
+                    !it.isUsed &&
+                    it.statusEnum == ProxyStatus.LIVE
+            }
+            val singleLive = allProxies.filter {
+                it.categoryEnum == ProxyCategory.SINGLE &&
+                    !it.isUsed &&
+                    it.id !in pendingLockedSingleIds &&
+                    it.credentialKey !in pendingLockedSingleKeys &&
+                    it.statusEnum == ProxyStatus.LIVE
+            }.distinctBy { it.credentialKey }
+
+            var mode = currentSettings.proxyPoolMode
+            if (mode == ProxyPoolMode.ROTATING && rotatingLive.isEmpty() && singleLive.isNotEmpty()) {
+                mode = ProxyPoolMode.SINGLE
+                repository.saveProxyPoolMode(ProxyPoolMode.SINGLE)
+                _uiMessage.value = "Auto-selected Single Proxy pool (${singleLive.size} unused live)."
+            }
+
+            val liveList = when (mode) {
+                ProxyPoolMode.ROTATING -> rotatingLive
+                ProxyPoolMode.SINGLE -> singleLive
+            }
+
+            if (liveList.isEmpty() && !currentSettings.allowDirectFallback) {
+                _uiMessage.value = when (mode) {
+                    ProxyPoolMode.ROTATING -> "No LIVE Rotating proxies found. Add a Rotating proxy or enable Direct Fallback."
+                    ProxyPoolMode.SINGLE -> "No unused LIVE Single proxies left. Add fresh Single proxies or enable Direct Fallback."
+                }
+                return@launch
+            }
+
+            val customCookies = if (currentSettings.cookiesEnabled) {
+                CookieParser.parse(currentSettings.rawCookies)
+            } else {
+                emptyList()
+            }
+
+            browserManager.startAutomation(
+                targetUrls = parsedUrls,
+                profileCount = currentSettings.profileCount,
+                liveProxies = liveList,
+                customCookies = customCookies,
+                trafficSource = currentSettings.trafficSource,
+                proxyPoolMode = mode,
+                allowDirectFallback = currentSettings.allowDirectFallback,
+                onSingleProxyUsed = { proxyId, exitIp ->
+                    pendingLockedSingleIds.add(proxyId)
+                    proxies.value.firstOrNull { it.id == proxyId }?.let { entity ->
+                        pendingLockedSingleKeys.add(entity.credentialKey)
+                    }
+                    viewModelScope.launch {
+                        repository.markProxyUsed(proxyId, exitIp)
+                    }
+                }
+            )
+        }
     }
 
     fun stopAutomation() {
+        startAutomationJob?.cancel()
+        startAutomationJob = null
         _inspectedSlotIndex.value = null
         browserManager.stopAutomation()
     }

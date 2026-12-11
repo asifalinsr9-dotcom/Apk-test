@@ -24,6 +24,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.example.data.CustomCookie
 import com.example.data.ProxyEntity
+import com.example.data.ProxyPoolMode
 import com.example.data.TrafficSource
 import com.example.network.LocalProxyServer
 import com.example.network.ProxyChecker
@@ -107,6 +108,7 @@ data class RunnerSessionState(
     val profileCount: Int = 5,
     val activeCookiesCount: Int = 0,
     val trafficSource: TrafficSource = TrafficSource.GOOGLE_SEARCH,
+    val proxyPoolMode: ProxyPoolMode = ProxyPoolMode.ROTATING,
     val usingProxyTunnel: Boolean = false,
     val localTunnelPort: Int? = null,
     val profiles: List<BrowserProfileState> = emptyList(),
@@ -133,10 +135,15 @@ class BrowserSessionManager(
     private val slotHttpClients = ConcurrentHashMap<Int, OkHttpClient>()
     private val ioBridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val slotIpVerifiedUnique = ConcurrentHashMap<Int, Boolean>()
+    private val consumedSingleProxyIds = ConcurrentHashMap.newKeySet<Long>()
+    private val consumedSingleProxyKeys = ConcurrentHashMap.newKeySet<String>()
     private val ipAllocationMutex = Mutex()
     private var latestLiveProxies: List<ProxyEntity> = emptyList()
     private var activeCustomCookies: List<CustomCookie> = emptyList()
     private var activeTrafficSource: TrafficSource = TrafficSource.GOOGLE_SEARCH
+    private var activeProxyPoolMode: ProxyPoolMode = ProxyPoolMode.ROTATING
+    private var activeAllowDirectFallback: Boolean = true
+    private var onSingleProxyUsedCallback: ((Long, String?) -> Unit)? = null
     private var directSessionIp: String? = null
 
     private var backgroundHost: FrameLayout? = null
@@ -190,7 +197,10 @@ class BrowserSessionManager(
         profileCount: Int,
         liveProxies: List<ProxyEntity>,
         customCookies: List<CustomCookie> = emptyList(),
-        trafficSource: TrafficSource = TrafficSource.GOOGLE_SEARCH
+        trafficSource: TrafficSource = TrafficSource.GOOGLE_SEARCH,
+        proxyPoolMode: ProxyPoolMode = ProxyPoolMode.ROTATING,
+        allowDirectFallback: Boolean = true,
+        onSingleProxyUsed: (proxyId: Long, exitIp: String?) -> Unit = { _, _ -> }
     ) {
         stopAutomation(clearProxyAsync = false)
 
@@ -199,6 +209,9 @@ class BrowserSessionManager(
         latestLiveProxies = liveProxies
         activeCustomCookies = customCookies
         activeTrafficSource = trafficSource
+        activeProxyPoolMode = proxyPoolMode
+        activeAllowDirectFallback = allowDirectFallback
+        onSingleProxyUsedCallback = onSingleProxyUsed
         directSessionIp = null
 
         masterJob = scope.launch {
@@ -208,13 +221,16 @@ class BrowserSessionManager(
             activeSlotProxyIds.clear()
             sessionUsedIps.clear()
             verifiedProxyIps.clear()
+            consumedSingleProxyIds.clear()
+            consumedSingleProxyKeys.clear()
+            localProxyServer.strictSingleMode = (proxyPoolMode == ProxyPoolMode.SINGLE)
 
             val explorerTargetCount = ((profileCount * 2) / 5).coerceAtLeast(1)
             val explorerSlots = (1..profileCount).shuffled().take(explorerTargetCount).toSet()
 
             addLog(
                 "Launching $profileCount browsers ($explorerTargetCount Article Explorers) • " +
-                    "${FingerprintGenerator.userAgentPoolSize} UAs • 3x IP refresh check • Source: ${trafficSource.label}" +
+                    "Mode: ${proxyPoolMode.label} • Source: ${trafficSource.label}" +
                     if (customCookies.isNotEmpty()) " • ${customCookies.size} cookies" else ""
             )
 
@@ -222,7 +238,7 @@ class BrowserSessionManager(
                 directSessionIp = ProxyChecker.checkDirectExitIp()
             }
 
-            val initialProfiles = coroutineScope {
+            val rawProfiles = coroutineScope {
                 (1..profileCount).map { slotIdx ->
                     async {
                         if (slotIdx > 1 && liveProxies.isNotEmpty()) {
@@ -233,13 +249,21 @@ class BrowserSessionManager(
                         } else {
                             null to directSessionIp
                         }
+                        if (proxyPoolMode == ProxyPoolMode.SINGLE && assignedProxy == null) {
+                            return@async null
+                        }
+                        val resolvedExitIp = exitIp ?: if (assignedProxy == null) {
+                            directSessionIp ?: ProxyChecker.checkDirectExitIp().also { directSessionIp = it }
+                        } else {
+                            null
+                        }
                         buildFreshProfile(
                             slotIdx = slotIdx,
                             generation = 1,
                             isArticleExplorer = slotIdx in explorerSlots,
                             cleanedUrls = cleanedUrls,
                             assignedProxy = assignedProxy,
-                            exitIp = exitIp,
+                            exitIp = resolvedExitIp,
                             cookieCount = customCookies.size,
                             trafficSource = trafficSource
                         )
@@ -247,23 +271,51 @@ class BrowserSessionManager(
                 }.awaitAll()
             }
 
+            val initialProfiles = rawProfiles.filterNotNull()
+            if (initialProfiles.isEmpty()) {
+                addLog(
+                    "No unused live Single Proxies left (all moved to Used section).",
+                    isWarning = true
+                )
+                _sessionState.update {
+                    it.copy(
+                        isRunning = false,
+                        proxyPoolMode = proxyPoolMode,
+                        profiles = emptyList()
+                    )
+                }
+                return@launch
+            }
+
+            if (proxyPoolMode == ProxyPoolMode.SINGLE && initialProfiles.size < profileCount) {
+                addLog(
+                    "Launched ${initialProfiles.size}/$profileCount browsers (only ${initialProfiles.size} unused Single Proxies available)",
+                    isWarning = true
+                )
+            }
+
             // Configure and await local proxy tunnel BEFORE launching any WebView
-            val usingTunnel = liveProxies.isNotEmpty()
+            val activeAssignedProxies = initialProfiles.mapNotNull { it.assignedProxy }
+            val usingTunnel = activeAssignedProxies.isNotEmpty()
             val tunnelPort: Int? = if (usingTunnel) {
                 val port = withContext(Dispatchers.IO) {
                     val portNum = localProxyServer.start()
-                    val updatedPool = enrichProxiesWithVerifiedIps(liveProxies).shuffled()
+                    val poolForTable = if (proxyPoolMode == ProxyPoolMode.SINGLE) {
+                        enrichProxiesWithVerifiedIps(activeAssignedProxies)
+                    } else {
+                        enrichProxiesWithVerifiedIps(liveProxies).shuffled()
+                    }
                     val uaMap = initialProfiles.mapNotNull { p ->
                         p.assignedProxy?.let { p.fingerprint.userAgent to it }
                     }.toMap()
-                    localProxyServer.updateRoutingTable(updatedPool, uaMap)
+                    localProxyServer.updateRoutingTable(poolForTable, uaMap)
                     initialProfiles.forEach { p ->
                         configureSlotProxyClient(p.index, p.assignedProxy)
                     }
                     portNum
                 }
                 applyWebViewProxyOverride("127.0.0.1:$port")
-                addLog("Proxy tunnel active on 127.0.0.1:$port (${liveProxies.size} verified proxies)")
+                addLog("Proxy tunnel active on 127.0.0.1:$port (${activeAssignedProxies.size} active ${proxyPoolMode.label})")
                 port
             } else {
                 clearWebViewProxyOverride()
@@ -288,9 +340,10 @@ class BrowserSessionManager(
                     currentCycle = 1,
                     totalRotations = 0,
                     targetUrl = summaryUrl,
-                    profileCount = profileCount,
+                    profileCount = initialProfiles.size,
                     activeCookiesCount = customCookies.size,
                     trafficSource = trafficSource,
+                    proxyPoolMode = proxyPoolMode,
                     usingProxyTunnel = usingTunnel,
                     localTunnelPort = tunnelPort,
                     profiles = initialProfiles
@@ -324,6 +377,10 @@ class BrowserSessionManager(
         sessionUsedIps.clear()
         verifiedProxyIps.clear()
         slotIpVerifiedUnique.clear()
+        consumedSingleProxyIds.clear()
+        consumedSingleProxyKeys.clear()
+        onSingleProxyUsedCallback = null
+        localProxyServer.strictSingleMode = false
         localProxyServer.stop()
         if (clearProxyAsync) {
             scope.launch {
@@ -359,6 +416,11 @@ class BrowserSessionManager(
                 previousIp = previousIp,
                 previousProxyId = previousProxyId
             )
+            if (activeProxyPoolMode == ProxyPoolMode.SINGLE && newProxy == null) {
+                updateProfile(slotIdx) { it.copy(phase = current.phase) }
+                addLog("Browser #$slotIdx: no unused Single Proxies remaining", isWarning = true)
+                return@launch
+            }
             val resolvedProxy = newProxy ?: current.assignedProxy
             withContext(Dispatchers.IO) {
                 configureSlotProxyClient(slotIdx, resolvedProxy)
@@ -476,6 +538,10 @@ class BrowserSessionManager(
         previousProxyId: Long? = null
     ): Pair<ProxyEntity?, String?> {
         if (liveProxies.isEmpty()) return null to null
+
+        if (activeProxyPoolMode == ProxyPoolMode.SINGLE) {
+            return claimNextUnusedSingleProxy(slotIdx, liveProxies)
+        }
 
         var nonActiveFallback: Pair<ProxyEntity, String>? = null
         var lastResortFallback: Pair<ProxyEntity, String>? = null
@@ -624,13 +690,68 @@ class BrowserSessionManager(
         return randomProxy to (verifiedProxyIps[randomProxy.id] ?: randomProxy.exitIp)
     }
 
+    /**
+     * Atomically claims ONE unused Single Proxy for a browser slot, checks it live,
+     * immediately locks it into the Used section via callback, and NEVER reuses it.
+     */
+    private suspend fun claimNextUnusedSingleProxy(
+        slotIdx: Int,
+        singleProxiesPool: List<ProxyEntity>
+    ): Pair<ProxyEntity?, String?> {
+        val attemptedIds = HashSet<Long>()
+        while (masterJob?.isActive == true) {
+            val candidate = ipAllocationMutex.withLock {
+                val next = selectNextUnusedSingleProxyCandidate(
+                    pool = singleProxiesPool,
+                    consumedIds = consumedSingleProxyIds,
+                    attemptedIds = attemptedIds,
+                    consumedKeys = consumedSingleProxyKeys
+                )
+                if (next != null) {
+                    consumedSingleProxyIds.add(next.id)
+                    consumedSingleProxyKeys.add(next.credentialKey)
+                    attemptedIds.add(next.id)
+                }
+                next
+            } ?: return null to null
+
+            val result = ProxyChecker.checkProxy(candidate)
+            val freshIp = result.exitIp
+            if (result.isLive && !freshIp.isNullOrBlank()) {
+                val enriched = candidate.copy(exitIp = freshIp, isUsed = true)
+                ipAllocationMutex.withLock {
+                    activeSlotIps[slotIdx] = freshIp
+                    activeSlotProxyIds[slotIdx] = candidate.id
+                    sessionUsedIps.add(freshIp)
+                    slotIpVerifiedUnique[slotIdx] = true
+                }
+                onSingleProxyUsedCallback?.invoke(candidate.id, freshIp)
+                addLog("Browser #$slotIdx claimed Single Proxy ${candidate.endpointDisplay} ($freshIp) -> moved to Used")
+                return enriched to freshIp
+            } else {
+                // Proxy failed live verification before session started; release reservation so another proxy is tried
+                ipAllocationMutex.withLock {
+                    consumedSingleProxyIds.remove(candidate.id)
+                    consumedSingleProxyKeys.remove(candidate.credentialKey)
+                }
+                addLog("Single Proxy ${candidate.endpointDisplay} failed check — trying next unused proxy", isWarning = true)
+            }
+        }
+        return null to null
+    }
+
     private fun refreshTunnelRoutingTable(liveProxies: List<ProxyEntity>) {
         if (liveProxies.isEmpty()) return
         val activeProfiles = _sessionState.value.profiles
+        val poolForTable = if (activeProxyPoolMode == ProxyPoolMode.SINGLE) {
+            enrichProxiesWithVerifiedIps(activeProfiles.mapNotNull { it.assignedProxy })
+        } else {
+            enrichProxiesWithVerifiedIps(liveProxies).shuffled()
+        }
         val uaMap = activeProfiles.mapNotNull { p ->
             p.assignedProxy?.let { p.fingerprint.userAgent to it }
         }.toMap()
-        localProxyServer.updateRoutingTable(enrichProxiesWithVerifiedIps(liveProxies).shuffled(), uaMap)
+        localProxyServer.updateRoutingTable(poolForTable, uaMap)
     }
 
     private suspend fun runIndependentSlotLoop(
@@ -674,13 +795,53 @@ class BrowserSessionManager(
             } else {
                 null to (directSessionIp ?: ProxyChecker.checkDirectExitIp().also { directSessionIp = it })
             }
+
+            if (shouldCloseSlotWhenSingleExhausted(
+                    proxyPoolMode = activeProxyPoolMode,
+                    hadLiveProxies = liveProxies.isNotEmpty(),
+                    nextProxy = nextProxy
+                )
+            ) {
+                var remainingCount = 0
+                _sessionState.update { state ->
+                    val remaining = state.profiles.filterNot { it.index == slotIdx }
+                    remainingCount = remaining.size
+                    state.copy(
+                        totalRotations = totalDone,
+                        profileCount = remainingCount,
+                        profiles = remaining
+                    )
+                }
+                if (inspectedSlotIndex == slotIdx) {
+                    inspectedSlotIndex = null
+                }
+                if (remainingCount > 0) {
+                    refreshTunnelRoutingTable(liveProxies)
+                }
+                addLog(
+                    "Browser #$slotIdx closed: no unused Single Proxies left ($remainingCount browser(s) still running)",
+                    isWarning = true
+                )
+                if (remainingCount == 0) {
+                    addLog("All Single Proxies used — stopping automation automatically", isWarning = true)
+                    stopAutomation()
+                }
+                break
+            }
+
+            val resolvedNextIp = nextIp ?: if (nextProxy == null) {
+                directSessionIp ?: ProxyChecker.checkDirectExitIp().also { directSessionIp = it }
+            } else {
+                null
+            }
+
             val nextProfile = buildFreshProfile(
                 slotIdx = slotIdx,
                 generation = generation,
                 isArticleExplorer = isArticleExplorer,
                 cleanedUrls = cleanedUrls,
                 assignedProxy = nextProxy,
-                exitIp = nextIp,
+                exitIp = resolvedNextIp,
                 cookieCount = activeCustomCookies.size,
                 trafficSource = activeTrafficSource,
                 excludeUserAgent = previousUa
@@ -719,10 +880,10 @@ class BrowserSessionManager(
             delay(1000L)
         }
 
-        // Duplicate IP safety re-check after page launch: if another concurrent slot ended up with the same IP
-        // while unique IPs are expected, automatically switch proxy and refresh the browser!
+        // Duplicate IP safety re-check after page launch (Rotating pool only): if another concurrent slot
+        // ended up with the same IP while unique IPs are expected, automatically switch proxy and refresh!
         val myIp = _sessionState.value.profiles.firstOrNull { it.id == profileId }?.currentExitIp
-        if (!myIp.isNullOrBlank() && slotIpVerifiedUnique[slotIdx] == true) {
+        if (activeProxyPoolMode == ProxyPoolMode.ROTATING && !myIp.isNullOrBlank() && slotIpVerifiedUnique[slotIdx] == true) {
             val duplicateExists = activeSlotIps.any { (otherSlot, otherIp) ->
                 otherSlot != slotIdx && otherIp == myIp
             }
@@ -940,19 +1101,28 @@ class BrowserSessionManager(
 
             settings.apply {
                 javaScriptEnabled = true
+                javaScriptCanOpenWindowsAutomatically = true
                 domStorageEnabled = true
-                databaseEnabled = false
+                databaseEnabled = true
                 useWideViewPort = true
                 loadWithOverviewMode = true
+                loadsImagesAutomatically = true
+                blockNetworkImage = false
+                blockNetworkLoads = false
                 setSupportZoom(false)
                 builtInZoomControls = false
                 displayZoomControls = false
-                mediaPlaybackRequiresUserGesture = true
+                mediaPlaybackRequiresUserGesture = false
                 setGeolocationEnabled(false)
                 offscreenPreRaster = false
-                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                 cacheMode = WebSettings.LOAD_NO_CACHE
                 userAgentString = fp.userAgent
+            }
+            runCatching {
+                val cm = CookieManager.getInstance()
+                cm.setAcceptCookie(true)
+                cm.setAcceptThirdPartyCookies(this, true)
             }
 
             val injectionJs = fp.buildInjectionScript(
@@ -1137,6 +1307,7 @@ class BrowserSessionManager(
 
             var hasUa = false
             var hasLang = false
+            var hasCookie = false
             req.requestHeaders.forEach { (k, v) ->
                 val lower = k.lowercase()
                 if (lower == "accept-encoding" || lower == "host" || lower == "content-length" || lower == "connection") {
@@ -1144,7 +1315,16 @@ class BrowserSessionManager(
                 }
                 if (lower == "user-agent") hasUa = true
                 if (lower == "accept-language") hasLang = true
+                if (lower == "cookie") hasCookie = true
                 builder.header(k, v)
+            }
+            if (!hasCookie) {
+                runCatching {
+                    val cmCookie = CookieManager.getInstance().getCookie(uri.toString())
+                    if (!cmCookie.isNullOrBlank()) {
+                        builder.header("Cookie", cmCookie)
+                    }
+                }
             }
             val fp = profile.fingerprint
             if (!hasUa) builder.header("User-Agent", fp.userAgent)
@@ -1155,6 +1335,14 @@ class BrowserSessionManager(
             }
 
             client.newCall(builder.build()).execute().use { resp ->
+                runCatching {
+                    val cm = CookieManager.getInstance()
+                    val finalUrlStr = resp.request.url.toString()
+                    resp.headers("Set-Cookie").forEach { setCookie ->
+                        cm.setCookie(finalUrlStr, setCookie)
+                    }
+                }
+
                 val finalUrl = resp.request.url
                 if (req.isForMainFrame && !finalUrl.host.equals(uri.host, ignoreCase = true)) {
                     val escapedDest = finalUrl.toString().replace("'", "\\'")
@@ -1169,9 +1357,26 @@ class BrowserSessionManager(
                     )
                 }
 
-                val defaultMime = if (req.isForMainFrame) "text/html" else "application/octet-stream"
-                val contentType = resp.header("Content-Type") ?: defaultMime
-                val mimeType = contentType.substringBefore(';').trim().ifBlank { defaultMime }
+                if (resp.code == 304) {
+                    return@use null
+                }
+
+                val pathLower = uri.path?.lowercase().orEmpty()
+                val guessedMime = when {
+                    req.isForMainFrame -> "text/html"
+                    pathLower.endsWith(".js") || pathLower.endsWith(".mjs") -> "application/javascript"
+                    pathLower.endsWith(".css") -> "text/css"
+                    pathLower.endsWith(".json") -> "application/json"
+                    pathLower.endsWith(".svg") -> "image/svg+xml"
+                    pathLower.endsWith(".png") -> "image/png"
+                    pathLower.endsWith(".jpg") || pathLower.endsWith(".jpeg") -> "image/jpeg"
+                    pathLower.endsWith(".gif") -> "image/gif"
+                    pathLower.endsWith(".webp") -> "image/webp"
+                    pathLower.endsWith(".html") || pathLower.endsWith(".htm") -> "text/html"
+                    else -> "application/octet-stream"
+                }
+                val contentType = resp.header("Content-Type") ?: guessedMime
+                val mimeType = contentType.substringBefore(';').trim().ifBlank { guessedMime }
                 val charset = contentType.substringAfter("charset=", "").substringBefore(';').trim().ifBlank { null }
 
                 val respHeaders = LinkedHashMap<String, String>()
@@ -1184,7 +1389,7 @@ class BrowserSessionManager(
                     respHeaders[name] = resp.headers.value(i)
                 }
 
-                val rawBody = if (method == "HEAD") {
+                val rawBody = if (method == "HEAD" || resp.code == 204) {
                     ByteArray(0)
                 } else {
                     val body = resp.body
@@ -1196,7 +1401,11 @@ class BrowserSessionManager(
                 }
 
                 val statusCode = resp.code.takeIf { it in 100..599 } ?: 200
-                val reason = resp.message.takeIf { it.isNotBlank() } ?: "OK"
+                val reason = when {
+                    statusCode == 204 -> "No Content"
+                    resp.message.isNotBlank() -> resp.message
+                    else -> "OK"
+                }
                 WebResourceResponse(
                     mimeType,
                     charset,
@@ -1244,6 +1453,7 @@ class BrowserSessionManager(
         slotHttpClients.remove(slotIdx)?.let { old ->
             runCatching { old.connectionPool.evictAll() }
         }
+        localProxyServer.unregisterSlotProxy(slotIdx)
         val webView = activeWebViews.remove(slotIdx) ?: return
         runCatching {
             webView.onPause()
@@ -1266,7 +1476,7 @@ class BrowserSessionManager(
             val cm = CookieManager.getInstance()
             cm.removeAllCookies(null)
             cm.flush()
-            cm.setAcceptCookie(false)
+            cm.setAcceptCookie(true)
             WebStorage.getInstance().deleteAllData()
         }
     }
@@ -1338,6 +1548,33 @@ class BrowserSessionManager(
             trimmed
         } else {
             "https://$trimmed"
+        }
+    }
+
+    companion object {
+        internal fun selectNextUnusedSingleProxyCandidate(
+            pool: List<ProxyEntity>,
+            consumedIds: Set<Long>,
+            attemptedIds: Set<Long>,
+            consumedKeys: Set<String> = emptySet()
+        ): ProxyEntity? {
+            return pool
+                .filter {
+                    !it.isUsed &&
+                        it.id !in consumedIds &&
+                        it.id !in attemptedIds &&
+                        it.credentialKey !in consumedKeys
+                }
+                .shuffled()
+                .firstOrNull()
+        }
+
+        internal fun shouldCloseSlotWhenSingleExhausted(
+            proxyPoolMode: ProxyPoolMode,
+            hadLiveProxies: Boolean,
+            nextProxy: ProxyEntity?
+        ): Boolean {
+            return proxyPoolMode == ProxyPoolMode.SINGLE && hadLiveProxies && nextProxy == null
         }
     }
 }

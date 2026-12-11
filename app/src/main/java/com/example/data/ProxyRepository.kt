@@ -24,7 +24,8 @@ data class RunnerSettings(
     val allowDirectFallback: Boolean = true,
     val cookiesEnabled: Boolean = false,
     val rawCookies: String = "",
-    val trafficSource: TrafficSource = TrafficSource.GOOGLE_SEARCH
+    val trafficSource: TrafficSource = TrafficSource.GOOGLE_SEARCH,
+    val proxyPoolMode: ProxyPoolMode = ProxyPoolMode.ROTATING
 )
 
 class ProxyRepository(
@@ -38,6 +39,7 @@ class ProxyRepository(
         val COOKIES_ENABLED = booleanPreferencesKey("cookies_enabled")
         val RAW_COOKIES = stringPreferencesKey("raw_cookies")
         val TRAFFIC_SOURCE = stringPreferencesKey("traffic_source")
+        val PROXY_POOL_MODE = stringPreferencesKey("proxy_pool_mode")
     }
 
     val allProxies: Flow<List<ProxyEntity>> = proxyDao.observeAllProxies()
@@ -53,17 +55,24 @@ class ProxyRepository(
             val savedSource = prefs[Keys.TRAFFIC_SOURCE]?.let { name ->
                 runCatching { TrafficSource.valueOf(name) }.getOrNull()
             } ?: TrafficSource.GOOGLE_SEARCH
+            val savedPoolMode = prefs[Keys.PROXY_POOL_MODE]?.let { name ->
+                runCatching { ProxyPoolMode.valueOf(name) }.getOrNull()
+            } ?: ProxyPoolMode.ROTATING
             RunnerSettings(
                 targetUrl = prefs[Keys.TARGET_URL] ?: "https://example.com",
                 profileCount = (prefs[Keys.PROFILE_COUNT] ?: 5).let { if (it in listOf(5, 10, 20)) it else 5 },
                 allowDirectFallback = prefs[Keys.ALLOW_DIRECT_FALLBACK] ?: true,
                 cookiesEnabled = prefs[Keys.COOKIES_ENABLED] ?: false,
                 rawCookies = prefs[Keys.RAW_COOKIES] ?: "",
-                trafficSource = savedSource
+                trafficSource = savedSource,
+                proxyPoolMode = savedPoolMode
             )
         }
 
     suspend fun getAllProxiesSnapshot(): List<ProxyEntity> = proxyDao.getAllProxiesSnapshot()
+
+    suspend fun getUnusedProxiesByCategory(category: ProxyCategory): List<ProxyEntity> =
+        proxyDao.getUnusedProxiesByCategory(category.name)
 
     suspend fun addProxy(proxy: ProxyEntity): Long = proxyDao.insertProxy(proxy)
 
@@ -91,9 +100,22 @@ class ProxyRepository(
         )
     }
 
+    suspend fun markProxyUsed(id: Long, exitIp: String?) {
+        proxyDao.markProxyUsed(
+            id = id,
+            usedAt = System.currentTimeMillis(),
+            exitIp = exitIp?.takeIf { it.isNotBlank() }
+        )
+    }
+
     suspend fun deleteProxy(id: Long) = proxyDao.deleteProxyById(id)
 
     suspend fun deleteDeadProxies() = proxyDao.deleteDeadProxies()
+
+    suspend fun deleteDeadProxiesByCategory(category: ProxyCategory) =
+        proxyDao.deleteDeadProxiesByCategory(category.name)
+
+    suspend fun deleteUsedProxies() = proxyDao.deleteUsedProxies()
 
     suspend fun saveTargetUrl(url: String) {
         context.dataStore.edit { prefs ->
@@ -128,6 +150,12 @@ class ProxyRepository(
     suspend fun saveTrafficSource(source: TrafficSource) {
         context.dataStore.edit { prefs ->
             prefs[Keys.TRAFFIC_SOURCE] = source.name
+        }
+    }
+
+    suspend fun saveProxyPoolMode(mode: ProxyPoolMode) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.PROXY_POOL_MODE] = mode.name
         }
     }
 }

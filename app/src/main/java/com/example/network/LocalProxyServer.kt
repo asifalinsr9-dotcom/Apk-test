@@ -53,6 +53,9 @@ class LocalProxyServer {
     private val _requestsRouted = MutableStateFlow(0L)
     val requestsRouted: StateFlow<Long> = _requestsRouted.asStateFlow()
 
+    @Volatile
+    var strictSingleMode: Boolean = false
+
     fun updateRoutingTable(
         proxies: List<ProxyEntity>,
         uaMappings: Map<String, ProxyEntity>
@@ -66,7 +69,7 @@ class LocalProxyServer {
         val seenIps = HashSet<String>()
         val deduped = mutableListOf<ProxyEntity>()
         val duplicates = mutableListOf<ProxyEntity>()
-        val combined = (uaMappings.values + proxies).distinctBy { "${it.host}:${it.port}:${it.username}" }
+        val combined = (uaMappings.values + proxies).distinctBy { it.credentialKey }
         for (p in combined) {
             val ip = p.exitIp?.trim().orEmpty()
             if (ip.isEmpty() || seenIps.add(ip)) {
@@ -124,6 +127,12 @@ class LocalProxyServer {
         return server.localPort
     }
 
+    fun unregisterSlotProxy(slotIdx: Int) {
+        slotPinnedProxies.remove(slotIdx)
+        slotAcceptJobs.remove(slotIdx)?.cancel()
+        runCatching { slotServers.remove(slotIdx)?.close() }
+    }
+
     internal fun getPinnedProxyForSlot(slotIdx: Int): ProxyEntity? = slotPinnedProxies[slotIdx]
 
     fun stop() {
@@ -151,6 +160,9 @@ class LocalProxyServer {
         val ordered = mutableListOf<ProxyEntity>()
         val matched = if (!userAgent.isNullOrBlank()) userAgentToProxy[userAgent] else null
         if (matched != null) {
+            if (strictSingleMode) {
+                return listOf(matched)
+            }
             ordered.add(matched)
         }
 
@@ -160,13 +172,13 @@ class LocalProxyServer {
         val startIdx = Math.floorMod(rrIndex.getAndIncrement(), size)
         for (offset in 0 until size) {
             val cand = activePool[(startIdx + offset) % size]
-            if (ordered.none { it.host == cand.host && it.port == cand.port && it.username == cand.username }) {
+            if (ordered.none { it.credentialKey == cand.credentialKey }) {
                 ordered.add(cand)
             }
         }
         for (cand in fallbackPool) {
             if (ordered.size >= 5) break
-            if (ordered.none { it.host == cand.host && it.port == cand.port && it.username == cand.username }) {
+            if (ordered.none { it.credentialKey == cand.credentialKey }) {
                 ordered.add(cand)
             }
         }
@@ -203,7 +215,8 @@ class LocalProxyServer {
 
                 // Strictly pin slot traffic to ONLY that slot's assigned proxy/location (zero cross-city leakage)
                 val candidates = if (pinnedSlotIdx != null) {
-                    slotPinnedProxies[pinnedSlotIdx]?.let { listOf(it) } ?: buildCandidateList(userAgent)
+                    slotPinnedProxies[pinnedSlotIdx]?.let { listOf(it) }
+                        ?: if (strictSingleMode) emptyList() else buildCandidateList(userAgent)
                 } else {
                     buildCandidateList(userAgent)
                 }

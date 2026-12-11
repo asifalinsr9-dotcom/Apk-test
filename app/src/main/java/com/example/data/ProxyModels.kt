@@ -16,6 +16,16 @@ enum class ProxyStatus(val label: String) {
     DEAD("Dead")
 }
 
+enum class ProxyCategory(val label: String) {
+    ROTATING("Rotating Proxy"),
+    SINGLE("Single Proxy")
+}
+
+enum class ProxyPoolMode(val label: String) {
+    ROTATING("Rotating"),
+    SINGLE("Single (1x Use)")
+}
+
 @Entity(tableName = "proxies")
 data class ProxyEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
@@ -29,7 +39,10 @@ data class ProxyEntity(
     val exitIp: String? = null,
     val lastCheckedAt: Long? = null,
     val lastError: String? = null,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val category: String = ProxyCategory.SINGLE.name,
+    val isUsed: Boolean = false,
+    val usedAt: Long? = null
 ) {
     val protocolEnum: ProxyProtocol
         get() = runCatching { ProxyProtocol.valueOf(protocol) }.getOrDefault(ProxyProtocol.HTTP)
@@ -37,8 +50,14 @@ data class ProxyEntity(
     val statusEnum: ProxyStatus
         get() = runCatching { ProxyStatus.valueOf(status) }.getOrDefault(ProxyStatus.UNCHECKED)
 
+    val categoryEnum: ProxyCategory
+        get() = runCatching { ProxyCategory.valueOf(category) }.getOrDefault(ProxyCategory.SINGLE)
+
     val endpointDisplay: String
         get() = "$host:$port"
+
+    val credentialKey: String
+        get() = "${protocolEnum.name}:${host.trim().lowercase()}:$port:${username.trim()}:$password"
 }
 
 data class ProxyCheckResult(
@@ -57,18 +76,26 @@ object ProxyParser {
      * - host:port:user:pass
      * - host:port
      */
-    fun parseLines(raw: String, defaultProtocol: ProxyProtocol): List<ProxyEntity> {
+    fun parseLines(
+        raw: String,
+        defaultProtocol: ProxyProtocol,
+        category: ProxyCategory = ProxyCategory.SINGLE
+    ): List<ProxyEntity> {
         val result = mutableListOf<ProxyEntity>()
         raw.lineSequence()
             .map { it.trim() }
             .filter { it.isNotEmpty() && !it.startsWith("#") }
             .forEach { line ->
-                parseSingle(line, defaultProtocol)?.let { result.add(it) }
+                parseSingle(line, defaultProtocol, category)?.let { result.add(it) }
             }
         return result
     }
 
-    fun parseSingle(input: String, defaultProtocol: ProxyProtocol): ProxyEntity? {
+    fun parseSingle(
+        input: String,
+        defaultProtocol: ProxyProtocol,
+        category: ProxyCategory = ProxyCategory.SINGLE
+    ): ProxyEntity? {
         var text = input.trim()
         if (text.isEmpty()) return null
 
@@ -112,7 +139,8 @@ object ProxyParser {
                     port = port,
                     protocol = protocol.name,
                     username = username,
-                    password = password
+                    password = password,
+                    category = category.name
                 )
             }
             4 -> {
@@ -124,7 +152,8 @@ object ProxyParser {
                     port = port,
                     protocol = protocol.name,
                     username = parts[2].trim(),
-                    password = parts[3].trim()
+                    password = parts[3].trim(),
+                    category = category.name
                 )
             }
             else -> null

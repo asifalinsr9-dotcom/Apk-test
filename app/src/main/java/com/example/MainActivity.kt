@@ -103,7 +103,9 @@ fun ProxyPulseApp(
         }
     }
 
-    val liveProxyCount = remember(proxies) { proxies.count { it.statusEnum == ProxyStatus.LIVE } }
+    val liveProxyCount = remember(proxies) {
+        proxies.count { !it.isUsed && it.statusEnum == ProxyStatus.LIVE }
+    }
     val inspectedProfile = remember(inspectedSlotIndex, sessionState.profiles) {
         sessionState.profiles.firstOrNull { it.index == inspectedSlotIndex }
     }
@@ -117,8 +119,7 @@ fun ProxyPulseApp(
                 }
             },
             modifier = Modifier
-                .width(120.dp)
-                .height(200.dp)
+                .fillMaxSize()
                 .zIndex(-1f)
         )
 
@@ -233,6 +234,7 @@ fun ProxyPulseApp(
                         requestsRouted = requestsRouted,
                         onUrlChange = viewModel::updateTargetUrl,
                         onTrafficSourceSelect = viewModel::selectTrafficSource,
+                        onProxyPoolModeSelect = viewModel::selectProxyPoolMode,
                         onProfileCountSelect = viewModel::selectProfileCount,
                         onDirectFallbackChange = viewModel::setAllowDirectFallback,
                         onCookiesToggle = viewModel::setCookiesEnabled,
@@ -244,13 +246,16 @@ fun ProxyPulseApp(
 
                     AppTab.PROXIES -> ProxiesScreen(
                         proxies = proxies,
+                        activePoolMode = settings.proxyPoolMode,
                         isCheckingAll = isCheckingAll,
+                        onSelectPoolMode = viewModel::selectProxyPoolMode,
                         onAddSingleProxy = viewModel::addSingleProxy,
                         onAddBulkProxies = viewModel::addBulkProxies,
                         onCheckProxy = viewModel::checkProxy,
                         onCheckAll = viewModel::checkAllProxies,
                         onDeleteProxy = viewModel::deleteProxy,
-                        onClearDead = viewModel::clearDeadProxies
+                        onClearDead = viewModel::clearDeadProxies,
+                        onClearUsed = viewModel::clearUsedProxies
                     )
 
                     AppTab.BROWSERS -> BrowsersScreen(

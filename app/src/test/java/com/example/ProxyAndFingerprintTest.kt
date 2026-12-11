@@ -166,6 +166,8 @@ class ProxyAndFingerprintTest {
         val js = fp.buildInjectionScript(isolateStorage = true)
         assertTrue(js.contains("__ppAnalyticsBridge"))
         assertTrue(js.contains("sendBeacon"))
+        assertTrue(js.contains("googlesyndication.com"))
+        assertTrue(js.contains("this.__ppMethod === 'POST'"))
     }
 
     @Test
@@ -194,5 +196,112 @@ class ProxyAndFingerprintTest {
         assertEquals("142.118.12.34", com.example.network.ProxyChecker.parseIpFromJsonOrText("142.118.12.34\n"))
         assertEquals(null, com.example.network.ProxyChecker.parseIpFromJsonOrText("1.1.1.1"))
         assertEquals(null, com.example.network.ProxyChecker.parseIpFromJsonOrText("192.168.1.10"))
+    }
+
+    @Test
+    fun proxyCategory_and_singleProxyOneTimeLock_neverReuseUsedProxies() {
+        val rotating = ProxyParser.parseLines(
+            "p.webshare.io:80:unifwmgf-CA-rotate:hqzgj1wpiqpi",
+            ProxyProtocol.HTTP,
+            com.example.data.ProxyCategory.ROTATING
+        )
+        assertEquals(1, rotating.size)
+        assertEquals(com.example.data.ProxyCategory.ROTATING, rotating[0].categoryEnum)
+        assertEquals(false, rotating[0].isUsed)
+
+        val single1 = com.example.data.ProxyEntity(
+            id = 101L,
+            host = "10.0.0.1",
+            port = 8080,
+            category = com.example.data.ProxyCategory.SINGLE.name,
+            isUsed = false
+        )
+        val single2 = com.example.data.ProxyEntity(
+            id = 102L,
+            host = "10.0.0.2",
+            port = 8080,
+            category = com.example.data.ProxyCategory.SINGLE.name,
+            isUsed = false
+        )
+        val alreadyUsedInDb = com.example.data.ProxyEntity(
+            id = 103L,
+            host = "10.0.0.3",
+            port = 8080,
+            category = com.example.data.ProxyCategory.SINGLE.name,
+            isUsed = true
+        )
+
+        val duplicateCredentialCopy = com.example.data.ProxyEntity(
+            id = 104L,
+            host = "10.0.0.1",
+            port = 8080,
+            category = com.example.data.ProxyCategory.SINGLE.name,
+            isUsed = false
+        )
+
+        val pool = listOf(single1, single2, alreadyUsedInDb, duplicateCredentialCopy)
+        val consumed = mutableSetOf<Long>()
+        val consumedKeys = mutableSetOf<String>()
+        val picked1 = com.example.browser.BrowserSessionManager.selectNextUnusedSingleProxyCandidate(
+            pool = pool,
+            consumedIds = consumed,
+            attemptedIds = emptySet(),
+            consumedKeys = consumedKeys
+        )
+        assertTrue(picked1 != null && picked1.id in setOf(101L, 102L, 104L))
+        consumed.add(picked1!!.id)
+        consumedKeys.add(picked1.credentialKey)
+
+        val picked2 = com.example.browser.BrowserSessionManager.selectNextUnusedSingleProxyCandidate(
+            pool = pool,
+            consumedIds = consumed,
+            attemptedIds = emptySet(),
+            consumedKeys = consumedKeys
+        )
+        assertTrue(picked2 != null && picked2.id in setOf(101L, 102L, 104L))
+        assertNotEquals(picked1.credentialKey, picked2!!.credentialKey)
+        consumed.add(picked2.id)
+        consumedKeys.add(picked2.credentialKey)
+
+        // Duplicate copy (104L) has same credentialKey as 101L, and all unique Single proxies are now consumed
+        val picked3 = com.example.browser.BrowserSessionManager.selectNextUnusedSingleProxyCandidate(
+            pool = pool,
+            consumedIds = consumed,
+            attemptedIds = emptySet(),
+            consumedKeys = consumedKeys
+        )
+        assertEquals(null, picked3)
+
+        // Verify strictSingleMode returns only the matched proxy (no borrowing other slots)
+        val server = com.example.network.LocalProxyServer().apply { strictSingleMode = true }
+        server.updateRoutingTable(
+            proxies = listOf(single1, single2),
+            uaMappings = mapOf("UA-SLOT-1" to single1, "UA-SLOT-2" to single2)
+        )
+        val strictCandidates = server.buildCandidateList("UA-SLOT-1")
+        assertEquals(listOf(single1), strictCandidates)
+
+        // Verify extra browsers auto-close when Single proxies run out (e.g. 7 proxies across 5 browsers -> 2 continue, 3 close)
+        assertTrue(
+            com.example.browser.BrowserSessionManager.shouldCloseSlotWhenSingleExhausted(
+                proxyPoolMode = com.example.data.ProxyPoolMode.SINGLE,
+                hadLiveProxies = true,
+                nextProxy = null
+            )
+        )
+        assertTrue(
+            !com.example.browser.BrowserSessionManager.shouldCloseSlotWhenSingleExhausted(
+                proxyPoolMode = com.example.data.ProxyPoolMode.SINGLE,
+                hadLiveProxies = true,
+                nextProxy = single1
+            )
+        )
+        assertTrue(
+            !com.example.browser.BrowserSessionManager.shouldCloseSlotWhenSingleExhausted(
+                proxyPoolMode = com.example.data.ProxyPoolMode.ROTATING,
+                hadLiveProxies = true,
+                nextProxy = null
+            )
+        )
     }
 }
