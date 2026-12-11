@@ -53,6 +53,7 @@ data class IpGeoInfo(
 
 object ProxyChecker {
     private val geoCache = ConcurrentHashMap<String, IpGeoInfo>()
+    private val traceCountryCache = ConcurrentHashMap<String, String>()
     private val geoClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(4000L, TimeUnit.MILLISECONDS)
@@ -72,24 +73,29 @@ object ProxyChecker {
     suspend fun checkProxy(proxy: ProxyEntity): ProxyCheckResult = withContext(Dispatchers.IO) {
         val startMs = System.currentTimeMillis()
         try {
-            val exitIp = when (proxy.protocolEnum) {
+            val (exitIp, traceCountry) = when (proxy.protocolEnum) {
                 ProxyProtocol.HTTP -> checkHttpProxy(proxy)
-                ProxyProtocol.HTTPS -> checkHttpsProxy(proxy)
-                ProxyProtocol.SOCKS5 -> checkSocks5Proxy(proxy)
+                ProxyProtocol.HTTPS -> checkHttpsProxy(proxy) to null
+                ProxyProtocol.SOCKS5 -> checkSocks5Proxy(proxy) to null
             }
             val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            val resolvedCountry = traceCountry
+                ?: traceCountryCache[exitIp]
+                ?: parseCountryHintFromUsername(proxy.username)
             ProxyCheckResult(
                 isLive = true,
                 latencyMs = elapsed,
                 exitIp = exitIp,
-                error = null
+                error = null,
+                countryCode = resolvedCountry
             )
         } catch (t: Throwable) {
             ProxyCheckResult(
                 isLive = false,
                 latencyMs = null,
                 exitIp = null,
-                error = t.message?.take(80) ?: t.javaClass.simpleName
+                error = t.message?.take(80) ?: t.javaClass.simpleName,
+                countryCode = null
             )
         }
     }
@@ -109,8 +115,14 @@ object ProxyChecker {
                         .build()
                     client.newCall(request).execute().use { response ->
                         if (response.isSuccessful) {
-                            val ip = parseIpFromJsonOrText(response.body?.string().orEmpty())
-                            if (!ip.isNullOrBlank()) return@withContext ip
+                            val body = response.body?.string().orEmpty()
+                            val ip = parseIpFromJsonOrText(body)
+                            if (!ip.isNullOrBlank()) {
+                                parseTraceCountryCode(body)?.let { loc ->
+                                    traceCountryCache[ip] = loc
+                                }
+                                return@withContext ip
+                            }
                         }
                     }
                 } catch (_: Throwable) {
@@ -123,13 +135,20 @@ object ProxyChecker {
         }
     }
 
-    suspend fun lookupIpGeo(ip: String): IpGeoInfo? = withContext(Dispatchers.IO) {
+    fun getCachedIpGeo(ip: String?): IpGeoInfo? {
+        val cleanIp = ip?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return geoCache[cleanIp]
+    }
+
+    suspend fun lookupIpGeo(ip: String, countryHint: String? = null): IpGeoInfo? = withContext(Dispatchers.IO) {
         val cleanIp = ip.trim()
         if (!isValidPublicExitIp(cleanIp)) return@withContext null
         geoCache[cleanIp]?.let { return@withContext it }
 
         val urls = listOf(
             "https://ipwho.is/$cleanIp",
+            "https://get.geojs.io/v1/ip/geo/$cleanIp.json",
+            "https://ipinfo.io/$cleanIp/json",
             "https://ipapi.co/$cleanIp/json/"
         )
         for (url in urls) {
@@ -153,7 +172,54 @@ object ProxyChecker {
                 // try fallback endpoint
             }
         }
+
+        val fallbackCc = (traceCountryCache[cleanIp] ?: normalizeCountryCode(countryHint))
+            ?.takeIf { it.isNotBlank() }
+        if (fallbackCc != null) {
+            val synthesized = IpGeoInfo(
+                ip = cleanIp,
+                countryCode = fallbackCc,
+                timezone = defaultTimezoneForCountry(fallbackCc),
+                isp = "",
+                isHosting = false
+            )
+            geoCache[cleanIp] = synthesized
+            return@withContext synthesized
+        }
         null
+    }
+
+    internal fun parseTraceCountryCode(body: String): String? {
+        val loc = Regex("""(?m)^loc\s*=\s*([A-Za-z]{2})\s*$""")
+            .find(body.trim())
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.trim()
+            ?.uppercase()
+            ?: return null
+        return normalizeCountryCode(loc)
+    }
+
+    internal fun parseCountryHintFromUsername(username: String?): String? {
+        val raw = username?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        // Matches patterns like: unifwmgf-NL-rotate, user-country-de, user_GB_rotate, user-nl
+        val tokenMatch = Regex("""(?:^|[-_.:])([A-Za-z]{2})(?:[-_.:]rotate|[-_.:]session|[-_.:]res|$)""", RegexOption.IGNORE_CASE)
+            .find(raw)
+            ?.groupValues
+            ?.getOrNull(1)
+        val explicitCountryMatch = Regex("""(?:country[-_:]|cc[-_:])([A-Za-z]{2})\b""", RegexOption.IGNORE_CASE)
+            .find(raw)
+            ?.groupValues
+            ?.getOrNull(1)
+        return normalizeCountryCode(explicitCountryMatch ?: tokenMatch)
+    }
+
+    internal fun normalizeCountryCode(raw: String?): String? {
+        val cc = raw?.trim()?.uppercase().orEmpty()
+        if (cc.length != 2 || !cc.all { it in 'A'..'Z' }) return null
+        if (cc in setOf("XX", "T1", "ZZ")) return null
+        return if (cc == "UK") "GB" else cc
     }
 
     internal fun parseIpGeoJson(ip: String, rawJson: String): IpGeoInfo? {
@@ -161,7 +227,8 @@ object ProxyChecker {
         if (!trimmed.startsWith("{")) return null
 
         val successFalse = Regex(""""success"\s*:\s*false\b""").containsMatchIn(trimmed)
-        if (successFalse) return null
+        val bogonTrue = Regex(""""bogon"\s*:\s*true\b""").containsMatchIn(trimmed)
+        if (successFalse || bogonTrue) return null
 
         fun extractJsonString(key: String): String {
             return Regex(""""$key"\s*:\s*"((?:\\.|[^"\\])*)"""")
@@ -174,11 +241,13 @@ object ProxyChecker {
                 .orEmpty()
         }
 
-        val country = extractJsonString("country_code")
-            .ifBlank { extractJsonString("countryCode") }
-            .uppercase()
+        val country = normalizeCountryCode(
+            extractJsonString("country_code")
+                .ifBlank { extractJsonString("countryCode") }
+                .ifBlank { extractJsonString("country") }
+        ).orEmpty()
 
-        // ipwho.is nests "timezone": { "id": "Europe/London", ... }, while ipapi.co uses "timezone": "Europe/London"
+        // ipwho.is nests "timezone": { "id": "Europe/London", ... }, while ipapi.co / ipinfo.io / geojs use "timezone": "Europe/London"
         val nestedTz = Regex(""""timezone"\s*:\s*\{[^}]*"id"\s*:\s*"([^"]+)"""")
             .find(trimmed)
             ?.groupValues
@@ -190,6 +259,7 @@ object ProxyChecker {
         val timezone = nestedTz.ifBlank { flatTz }.ifBlank { defaultTimezoneForCountry(country) }
 
         val isp = extractJsonString("isp")
+            .ifBlank { extractJsonString("organization_name") }
             .ifBlank { extractJsonString("org") }
         val typeStr = extractJsonString("type").lowercase()
         val ispLower = isp.lowercase()
@@ -217,19 +287,39 @@ object ProxyChecker {
         return when (countryCode.trim().uppercase()) {
             "US" -> "America/New_York"
             "CA" -> "America/Toronto"
+            "MX" -> "America/Mexico_City"
             "GB", "UK" -> "Europe/London"
+            "IE" -> "Europe/Dublin"
             "AU" -> "Australia/Sydney"
+            "NZ" -> "Pacific/Auckland"
             "DE" -> "Europe/Berlin"
             "FR" -> "Europe/Paris"
             "NL" -> "Europe/Amsterdam"
+            "BE" -> "Europe/Brussels"
+            "LU" -> "Europe/Luxembourg"
+            "CH" -> "Europe/Zurich"
+            "AT" -> "Europe/Vienna"
+            "SE" -> "Europe/Stockholm"
+            "NO" -> "Europe/Oslo"
+            "DK" -> "Europe/Copenhagen"
+            "FI" -> "Europe/Helsinki"
+            "PL" -> "Europe/Warsaw"
+            "PT" -> "Europe/Lisbon"
             "ES" -> "Europe/Madrid"
             "IT" -> "Europe/Rome"
+            "GR" -> "Europe/Athens"
+            "TR" -> "Europe/Istanbul"
+            "RO" -> "Europe/Bucharest"
             "IN" -> "Asia/Kolkata"
             "PK" -> "Asia/Karachi"
             "AE" -> "Asia/Dubai"
             "SG" -> "Asia/Singapore"
             "JP" -> "Asia/Tokyo"
+            "KR" -> "Asia/Seoul"
+            "HK" -> "Asia/Hong_Kong"
+            "TW" -> "Asia/Taipei"
             "BR" -> "America/Sao_Paulo"
+            "ZA" -> "Africa/Johannesburg"
             else -> "America/New_York"
         }
     }
@@ -243,18 +333,33 @@ object ProxyChecker {
             "NZ" -> "en-NZ"
             "IE" -> "en-IE"
             "DE" -> "de-DE"
+            "AT" -> "de-AT"
+            "CH" -> "de-CH"
             "FR" -> "fr-FR"
+            "BE" -> "nl-BE"
             "NL" -> "nl-NL"
             "ES" -> "es-ES"
+            "MX" -> "es-MX"
             "IT" -> "it-IT"
+            "PT" -> "pt-PT"
+            "SE" -> "sv-SE"
+            "NO" -> "nb-NO"
+            "DK" -> "da-DK"
+            "FI" -> "fi-FI"
+            "PL" -> "pl-PL"
+            "TR" -> "tr-TR"
             "IN" -> "en-IN"
             "SG" -> "en-SG"
+            "JP" -> "ja-JP"
+            "KR" -> "ko-KR"
+            "HK" -> "zh-HK"
+            "TW" -> "zh-TW"
             "BR" -> "pt-BR"
             else -> "en-US"
         }
     }
 
-    private fun checkHttpProxy(proxy: ProxyEntity): String {
+    private fun checkHttpProxy(proxy: ProxyEntity): Pair<String, String?> {
         val javaProxy = Proxy(Proxy.Type.HTTP, InetSocketAddress(proxy.host, proxy.port))
         val clientBuilder = OkHttpClient.Builder()
             .proxy(javaProxy)
@@ -294,7 +399,13 @@ object ProxyChecker {
                         }
                         val body = response.body?.string().orEmpty()
                         val ip = parseIpFromJsonOrText(body)
-                        if (!ip.isNullOrBlank()) return ip
+                        if (!ip.isNullOrBlank()) {
+                            val loc = parseTraceCountryCode(body)
+                            if (loc != null) {
+                                traceCountryCache[ip] = loc
+                            }
+                            return ip to loc
+                        }
                     }
                 } catch (t: Throwable) {
                     lastError = t

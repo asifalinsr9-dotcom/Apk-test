@@ -180,9 +180,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val newId = repository.addProxy(entity)
                 val saved = entity.copy(id = newId)
                 val result = ProxyChecker.checkProxy(saved)
+                val geo = if (result.isLive && !result.exitIp.isNullOrBlank()) {
+                    ProxyChecker.lookupIpGeo(
+                        ip = result.exitIp,
+                        countryHint = result.countryCode ?: ProxyChecker.parseCountryHintFromUsername(saved.username)
+                    )
+                } else null
                 repository.updateCheckResult(newId, result)
                 _uiMessage.value = if (result.isLive) {
-                    "${category.label} $cleanHost:$port is LIVE (${result.latencyMs}ms)"
+                    val geoTag = geo?.summaryBadge?.takeIf { it.isNotBlank() }?.let { " • $it" } ?: ""
+                    "${category.label} $cleanHost:$port is LIVE (${result.latencyMs}ms${result.exitIp?.let { " • $it" } ?: ""}$geoTag)"
                 } else {
                     "${category.label} $cleanHost:$port is DEAD (${result.error ?: "unreachable"})"
                 }
@@ -224,6 +231,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.markChecking(proxy.id)
             val result = ProxyChecker.checkProxy(proxy)
+            if (result.isLive && !result.exitIp.isNullOrBlank()) {
+                ProxyChecker.lookupIpGeo(
+                    ip = result.exitIp,
+                    countryHint = result.countryCode ?: ProxyChecker.parseCountryHintFromUsername(proxy.username)
+                )
+            }
             repository.updateCheckResult(proxy.id, result)
         }
     }
@@ -252,6 +265,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     async {
                         semaphore.withPermit {
                             val res = ProxyChecker.checkProxy(proxy)
+                            if (res.isLive && !res.exitIp.isNullOrBlank()) {
+                                ProxyChecker.lookupIpGeo(
+                                    ip = res.exitIp,
+                                    countryHint = res.countryCode ?: ProxyChecker.parseCountryHintFromUsername(proxy.username)
+                                )
+                            }
                             repository.updateCheckResult(proxy.id, res)
                             res.isLive
                         }

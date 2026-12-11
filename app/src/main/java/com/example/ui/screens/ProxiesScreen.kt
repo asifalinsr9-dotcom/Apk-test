@@ -62,6 +62,7 @@ import com.example.data.ProxyEntity
 import com.example.data.ProxyPoolMode
 import com.example.data.ProxyProtocol
 import com.example.data.ProxyStatus
+import com.example.network.ProxyChecker
 import com.example.ui.components.StatusPill
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberPulse
@@ -567,6 +568,9 @@ private fun ProxyItemCard(
                             overflow = TextOverflow.Ellipsis
                         )
                     } else if (!proxy.exitIp.isNullOrBlank()) {
+                        val geoBadge = remember(proxy.exitIp) {
+                            ProxyChecker.getCachedIpGeo(proxy.exitIp)?.summaryBadge?.takeIf { it.isNotBlank() }
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
                                 imageVector = Icons.Rounded.CheckCircle,
@@ -576,9 +580,11 @@ private fun ProxyItemCard(
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = "Exit IP: ${proxy.exitIp}",
+                                text = "Exit IP: ${proxy.exitIp}${geoBadge?.let { " ($it)" } ?: ""}",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = EmeraldLive
+                                color = EmeraldLive,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     } else if (!proxy.lastError.isNullOrBlank()) {
@@ -647,6 +653,7 @@ private fun AddProxyDialog(
 ) {
     var modeTab by remember { mutableIntStateOf(0) }
     var selectedCategory by remember { mutableStateOf(initialCategory) }
+    var userLockedCategory by remember { mutableStateOf(false) }
     var selectedProtocol by remember { mutableStateOf(ProxyProtocol.HTTP) }
     var host by remember { mutableStateOf("") }
     var port by remember { mutableStateOf("") }
@@ -682,7 +689,10 @@ private fun AddProxyDialog(
                                 .weight(1f)
                                 .height(44.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .clickable { selectedCategory = category }
+                                .clickable {
+                                    userLockedCategory = true
+                                    selectedCategory = category
+                                }
                                 .testTag("category_${category.name.lowercase()}"),
                             color = if (selected) VioletContainer else MaterialTheme.colorScheme.surfaceVariant,
                             shape = RoundedCornerShape(10.dp),
@@ -793,7 +803,12 @@ private fun AddProxyDialog(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = username,
-                            onValueChange = { username = it },
+                            onValueChange = { next ->
+                                username = next
+                                if (!userLockedCategory && next.contains("-rotate", ignoreCase = true)) {
+                                    selectedCategory = ProxyCategory.ROTATING
+                                }
+                            },
                             label = { Text("User (Optional)") },
                             singleLine = true,
                             modifier = Modifier.weight(1f)
@@ -809,7 +824,12 @@ private fun AddProxyDialog(
                 } else {
                     OutlinedTextField(
                         value = bulkText,
-                        onValueChange = { bulkText = it },
+                        onValueChange = { next ->
+                            bulkText = next
+                            if (!userLockedCategory && next.contains("-rotate", ignoreCase = true)) {
+                                selectedCategory = ProxyCategory.ROTATING
+                            }
+                        },
                         label = { Text("Paste Proxies (1 per line)") },
                         placeholder = {
                             Text("p.webshare.io:80:user:pass\nsocks5://user:pass@1.2.3.4:1080\n9.10.11.12:8080")

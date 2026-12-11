@@ -298,7 +298,12 @@ class BrowserSessionManager(
                         } else {
                             null
                         }
-                        val ipGeo = resolvedExitIp?.let { ProxyChecker.lookupIpGeo(it) }
+                        val ipGeo = resolvedExitIp?.let {
+                            ProxyChecker.lookupIpGeo(
+                                ip = it,
+                                countryHint = ProxyChecker.parseCountryHintFromUsername(assignedProxy?.username)
+                            )
+                        }
                         buildFreshProfile(
                             slotIdx = slotIdx,
                             generation = 1,
@@ -468,26 +473,44 @@ class BrowserSessionManager(
                 return@launch
             }
             val resolvedProxy = newProxy ?: current.assignedProxy
+            val resolvedIp = newIp ?: current.currentExitIp
+            val hintCc = ProxyChecker.parseCountryHintFromUsername(resolvedProxy?.username)
+            val newGeo = resolvedIp?.let { ProxyChecker.lookupIpGeo(it, hintCc) } ?: current.ipGeoInfo
+            val resolvedCc = newGeo?.countryCode ?: hintCc ?: current.fingerprint.countryCode
+            val resolvedTz = newGeo?.timezone?.takeIf { it.isNotBlank() }
+                ?: resolvedCc?.let { ProxyChecker.defaultTimezoneForCountry(it) }
+                ?: current.fingerprint.timezone
+            val resolvedOffset = newGeo?.timezoneOffsetMinutes
+                ?: (-java.util.TimeZone.getTimeZone(resolvedTz).getOffset(System.currentTimeMillis()) / 60000)
+            val resolvedLang = resolvedCc?.let { ProxyChecker.localeForCountryCode(it) } ?: current.fingerprint.language
+            val updatedFp = current.fingerprint.copy(
+                timezone = resolvedTz,
+                timezoneOffsetMinutes = resolvedOffset,
+                language = resolvedLang,
+                countryCode = resolvedCc
+            )
             withContext(Dispatchers.IO) {
                 configureSlotProxyClient(slotIdx, resolvedProxy)
             }
-            updateProfile(slotIdx) {
-                it.copy(
-                    assignedProxy = resolvedProxy,
-                    currentExitIp = newIp ?: it.currentExitIp,
-                    phase = BrowserPhase.LOADING
-                )
-            }
+            val updatedProfile = current.copy(
+                assignedProxy = resolvedProxy,
+                currentExitIp = resolvedIp,
+                ipGeoInfo = newGeo,
+                fingerprint = updatedFp,
+                phase = BrowserPhase.LOADING,
+                lastError = null,
+                loadProgress = 0
+            )
+            updateProfile(slotIdx) { updatedProfile }
             refreshTunnelRoutingTable(liveProxies)
-            val webView = activeWebViews[slotIdx]
-            if (webView != null) {
-                addLog("Browser #$slotIdx refreshed with IP ${newIp ?: "Direct"}")
-                val ref = activeTrafficSource.referrerUrl
-                if (!ref.isNullOrBlank()) {
-                    webView.loadUrl(current.currentUrl, mapOf("Referer" to ref))
-                } else {
-                    webView.loadUrl(current.currentUrl)
+            if (activeWebViews.containsKey(slotIdx)) {
+                destroySlotWebView(slotIdx)
+                withContext(Dispatchers.IO) {
+                    configureSlotProxyClient(slotIdx, resolvedProxy)
                 }
+                createAndLaunchWebView(updatedProfile, current.currentUrl)
+                val badge = newGeo?.summaryBadge?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+                addLog("Browser #$slotIdx refreshed with IP ${resolvedIp ?: "Direct"}$badge")
             }
         }
     }
@@ -545,14 +568,20 @@ class BrowserSessionManager(
         trafficSource: TrafficSource = activeTrafficSource,
         excludeUserAgent: String? = null
     ): BrowserProfileState {
+        val hintCc = ipGeo?.countryCode ?: ProxyChecker.parseCountryHintFromUsername(assignedProxy?.username)
+        val resolvedTz = ipGeo?.timezone?.takeIf { it.isNotBlank() }
+            ?: hintCc?.let { ProxyChecker.defaultTimezoneForCountry(it) }
+            ?: "America/New_York"
+        val resolvedOffset = ipGeo?.timezoneOffsetMinutes
+            ?: (-java.util.TimeZone.getTimeZone(resolvedTz).getOffset(System.currentTimeMillis()) / 60000)
         val fp = FingerprintGenerator.generate(
             cycleNumber = generation,
             profileIndex = slotIdx,
             excludeUserAgent = excludeUserAgent,
-            preferredLanguage = ipGeo?.countryCode?.let { ProxyChecker.localeForCountryCode(it) },
-            timezone = ipGeo?.timezone?.takeIf { it.isNotBlank() } ?: "America/New_York",
-            timezoneOffsetMinutes = ipGeo?.timezoneOffsetMinutes ?: 300,
-            countryCode = ipGeo?.countryCode
+            preferredLanguage = hintCc?.let { ProxyChecker.localeForCountryCode(it) },
+            timezone = resolvedTz,
+            timezoneOffsetMinutes = resolvedOffset,
+            countryCode = hintCc
         )
         val chosenUrl = cleanedUrls.random()
         val archetypeRoll = Random.nextInt(100)
@@ -900,7 +929,12 @@ class BrowserSessionManager(
             } else {
                 null
             }
-            val nextIpGeo = resolvedNextIp?.let { ProxyChecker.lookupIpGeo(it) }
+            val nextIpGeo = resolvedNextIp?.let {
+                ProxyChecker.lookupIpGeo(
+                    ip = it,
+                    countryHint = ProxyChecker.parseCountryHintFromUsername(nextProxy?.username)
+                )
+            }
 
             val nextProfile = buildFreshProfile(
                 slotIdx = slotIdx,
@@ -1547,11 +1581,11 @@ class BrowserSessionManager(
             if (method == "HEAD") builder.head() else builder.get()
 
             var hasUa = false
-            var hasLang = false
             var hasCookie = false
             req.requestHeaders.forEach { (k, v) ->
                 val lower = k.lowercase()
                 if (lower == "accept-encoding" ||
+                    lower == "accept-language" ||
                     lower == "host" ||
                     lower == "content-length" ||
                     lower == "connection" ||
@@ -1561,7 +1595,6 @@ class BrowserSessionManager(
                     return@forEach
                 }
                 if (lower == "user-agent") hasUa = true
-                if (lower == "accept-language") hasLang = true
                 if (lower == "cookie") hasCookie = true
                 builder.header(k, v)
             }
@@ -1594,7 +1627,13 @@ class BrowserSessionManager(
             }
             val fp = profile.fingerprint
             if (!hasUa) builder.header("User-Agent", fp.userAgent)
-            if (!hasLang) builder.header("Accept-Language", "${fp.language},${fp.language.substringBefore('-')};q=0.9")
+            val langPrefix = fp.language.substringBefore('-')
+            val acceptLang = if (langPrefix.equals("en", ignoreCase = true)) {
+                "${fp.language},en;q=0.9"
+            } else {
+                "${fp.language},$langPrefix;q=0.9,en;q=0.7"
+            }
+            builder.header("Accept-Language", acceptLang)
             fp.secChUaHeader?.let { builder.header("Sec-CH-UA", it) }
             fp.secChUaMobileHeader?.let { builder.header("Sec-CH-UA-Mobile", it) }
             fp.secChUaPlatformHeader?.let { builder.header("Sec-CH-UA-Platform", it) }

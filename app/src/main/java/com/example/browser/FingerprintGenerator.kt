@@ -490,10 +490,19 @@ data class BrowserFingerprint(
               def(window, 'outerWidth', () => ${if (isMobile) screenWidth else screenWidth});
               def(window, 'outerHeight', () => ${if (isMobile) screenHeight else screenHeight - 40});
 
-              // Sync Intl timezone & Date offset with proxy exit location
+              // Sync Intl timezone & Date offset with proxy exit location + block WebRTC IP leaks
               try {
-                const origResolvedOptions = Intl.DateTimeFormat.prototype.resolvedOptions;
-                Intl.DateTimeFormat.prototype.resolvedOptions = function() {
+                const OrigDateTimeFormat = Intl.DateTimeFormat;
+                const WrappedDateTimeFormat = function(locales, options) {
+                  const opts = options && typeof options === 'object' ? Object.assign({}, options) : {};
+                  if (!opts.timeZone) opts.timeZone = '$escapedTz';
+                  return new OrigDateTimeFormat(locales || '$escapedLang', opts);
+                };
+                WrappedDateTimeFormat.prototype = OrigDateTimeFormat.prototype;
+                WrappedDateTimeFormat.supportedLocalesOf = OrigDateTimeFormat.supportedLocalesOf.bind(OrigDateTimeFormat);
+                Intl.DateTimeFormat = WrappedDateTimeFormat;
+                const origResolvedOptions = OrigDateTimeFormat.prototype.resolvedOptions;
+                OrigDateTimeFormat.prototype.resolvedOptions = function() {
                   const res = origResolvedOptions.apply(this, arguments);
                   if (res && typeof res === 'object') {
                     res.timeZone = '$escapedTz';
@@ -504,6 +513,23 @@ data class BrowserFingerprint(
                 Date.prototype.getTimezoneOffset = function() {
                   return $timezoneOffsetMinutes;
                 };
+              } catch (e) {}
+
+              // Prevent WebRTC STUN/ICE UDP packets from leaking real device/VPN IP outside HTTP proxy
+              try {
+                const blockWebRtcCtor = function() {
+                  throw new DOMException('WebRTC peer connections are disabled for privacy', 'NotSupportedError');
+                };
+                ['RTCPeerConnection', 'webkitRTCPeerConnection', 'mozRTCPeerConnection'].forEach(name => {
+                  try {
+                    if (name in window) {
+                      Object.defineProperty(window, name, {
+                        get: () => blockWebRtcCtor,
+                        configurable: true
+                      });
+                    }
+                  } catch (e2) {}
+                });
               } catch (e) {}
 
               // Realistic network connection & Chrome/pointer matchMedia consistency

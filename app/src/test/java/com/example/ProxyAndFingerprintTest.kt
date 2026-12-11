@@ -405,11 +405,61 @@ class ProxyAndFingerprintTest {
         assertTrue(js.contains("getTimezoneOffset"))
         assertTrue(js.contains("AudioBuffer"))
         assertTrue(js.contains("matchMedia"))
+        assertTrue(js.contains("RTCPeerConnection"))
+        assertTrue(js.contains("Intl.DateTimeFormat"))
 
         val safariFp = chromeFp.copy(
             userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
         )
         assertEquals(null, safariFp.secChUaHeader)
         assertEquals(null, safariFp.secChUaPlatformHeader)
+    }
+
+    @Test
+    fun proxyChecker_extractsTraceLoc_usernameCountryHint_and_ipinfoGeojsFormats() {
+        val traceNl = """
+            fl=520f29
+            h=www.cloudflare.com
+            ip=185.107.56.10
+            colo=AMS
+            loc=NL
+        """.trimIndent()
+        assertEquals("185.107.56.10", com.example.network.ProxyChecker.parseIpFromJsonOrText(traceNl))
+        assertEquals("NL", com.example.network.ProxyChecker.parseTraceCountryCode(traceNl))
+        assertEquals(null, com.example.network.ProxyChecker.parseTraceCountryCode("loc=XX"))
+
+        assertEquals("NL", com.example.network.ProxyChecker.parseCountryHintFromUsername("unifwmgf-NL-rotate"))
+        assertEquals("CA", com.example.network.ProxyChecker.parseCountryHintFromUsername("unifwmgf-CA-rotate"))
+        assertEquals("DE", com.example.network.ProxyChecker.parseCountryHintFromUsername("user-country-de-session1"))
+        assertEquals("GB", com.example.network.ProxyChecker.parseCountryHintFromUsername("user_uk_rotate"))
+        assertEquals("Europe/Amsterdam", com.example.network.ProxyChecker.defaultTimezoneForCountry("NL"))
+        assertEquals("nl-NL", com.example.network.ProxyChecker.localeForCountryCode("NL"))
+
+        val ipinfoNl = """
+            {
+              "ip": "185.107.56.10",
+              "country": "NL",
+              "timezone": "Europe/Amsterdam",
+              "org": "AS12345 KPN B.V."
+            }
+        """.trimIndent()
+        val parsedIpinfo = com.example.network.ProxyChecker.parseIpGeoJson("185.107.56.10", ipinfoNl)
+        assertTrue(parsedIpinfo != null)
+        assertEquals("NL", parsedIpinfo!!.countryCode)
+        assertEquals("Europe/Amsterdam", parsedIpinfo.timezone)
+        assertEquals(false, parsedIpinfo.isHosting)
+
+        val geojsNl = """
+            {
+              "country_code": "NL",
+              "timezone": "Europe/Amsterdam",
+              "organization_name": "Leaseweb Netherlands B.V."
+            }
+        """.trimIndent()
+        val parsedGeojs = com.example.network.ProxyChecker.parseIpGeoJson("185.107.56.11", geojsNl)
+        assertTrue(parsedGeojs != null)
+        assertEquals("NL", parsedGeojs!!.countryCode)
+        assertEquals("Europe/Amsterdam", parsedGeojs.timezone)
+        assertEquals(true, parsedGeojs.isHosting)
     }
 }

@@ -64,7 +64,8 @@ data class ProxyCheckResult(
     val isLive: Boolean,
     val latencyMs: Long?,
     val exitIp: String?,
-    val error: String?
+    val error: String?,
+    val countryCode: String? = null
 )
 
 object ProxyParser {
