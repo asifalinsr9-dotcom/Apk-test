@@ -515,16 +515,35 @@ data class BrowserFingerprint(
                 };
               } catch (e) {}
 
-              // Prevent WebRTC STUN/ICE UDP packets from leaking real device/VPN IP outside HTTP proxy
+              // Prevent WebRTC STUN/ICE UDP packets from leaking real device/VPN IP without breaking ad scripts
               try {
-                const blockWebRtcCtor = function() {
-                  throw new DOMException('WebRTC peer connections are disabled for privacy', 'NotSupportedError');
+                const SafePeerConnection = function() {
+                  this.localDescription = null;
+                  this.remoteDescription = null;
+                  this.iceConnectionState = 'closed';
+                  this.connectionState = 'closed';
+                  this.signalingState = 'stable';
+                  this.onicecandidate = null;
+                  this.onconnectionstatechange = null;
+                  this.oniceconnectionstatechange = null;
+                };
+                SafePeerConnection.prototype = {
+                  createOffer: async function() { return { type: 'offer', sdp: '' }; },
+                  createAnswer: async function() { return { type: 'answer', sdp: '' }; },
+                  setLocalDescription: async function() {},
+                  setRemoteDescription: async function() {},
+                  addIceCandidate: async function() {},
+                  createDataChannel: function() { return { close: function(){}, send: function(){}, readyState: 'closed' }; },
+                  getStats: async function() { return new Map(); },
+                  addEventListener: function() {},
+                  removeEventListener: function() {},
+                  close: function() {}
                 };
                 ['RTCPeerConnection', 'webkitRTCPeerConnection', 'mozRTCPeerConnection'].forEach(name => {
                   try {
                     if (name in window) {
                       Object.defineProperty(window, name, {
-                        get: () => blockWebRtcCtor,
+                        get: () => SafePeerConnection,
                         configurable: true
                       });
                     }
@@ -743,57 +762,36 @@ object FingerprintGenerator {
 
     private val modernGeneratedUserAgents: List<String> by lazy {
         val androidModels = listOf(
-            "14; SM-S928B", "14; SM-S918B", "14; SM-A556E", "13; SM-A546B", "13; SM-G991B",
-            "14; Pixel 8 Pro", "14; Pixel 8", "15; Pixel 9", "13; Pixel 7", "14; 23127PN0CG",
-            "13; 23049PCD8G", "14; CPH2581", "14; V2307", "13; M2101K6G", "14; RMX3771"
+            "14; SM-S928B", "14; SM-S918B", "14; SM-S921B", "14; SM-A556E", "14; SM-A356B",
+            "13; SM-A546B", "13; SM-G991B", "14; SM-A155F", "14; Pixel 8 Pro", "14; Pixel 8",
+            "14; Pixel 8a", "15; Pixel 9", "15; Pixel 9 Pro", "13; Pixel 7", "13; Pixel 7a",
+            "14; 23127PN0CG", "14; 24030PN60G", "13; 23049PCD8G", "14; CPH2581", "14; CPH2449",
+            "14; V2307", "13; M2101K6G", "14; RMX3771", "14; XQ-DQ54", "13; NE2213"
         )
-        val chromeVers = listOf("124.0.0.0", "126.0.0.0", "128.0.0.0", "129.0.0.0", "130.0.0.0", "131.0.0.0", "132.0.0.0")
-        val iosVers = listOf("17_2", "17_4_1", "17_5_1", "17_6_1", "18_0", "18_1_1", "18_2")
-        val list = ArrayList<String>(180)
+        val chromeVers = listOf(
+            "122.0.0.0", "124.0.0.0", "125.0.0.0", "126.0.0.0", "127.0.0.0",
+            "128.0.0.0", "129.0.0.0", "130.0.0.0", "131.0.0.0", "132.0.0.0"
+        )
+        val list = ArrayList<String>(260)
         for (model in androidModels) {
             for (cv in chromeVers) {
                 list.add("Mozilla/5.0 (Linux; Android $model) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$cv Mobile Safari/537.36")
             }
         }
-        for (ios in iosVers) {
-            val safariTag = if (ios.startsWith("18")) "18.0" else "17.4"
-            list.add("Mozilla/5.0 (iPhone; CPU iPhone OS $ios like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/$safariTag Mobile/15E148 Safari/604.1")
-            list.add("Mozilla/5.0 (iPhone; CPU iPhone OS $ios like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.103 Mobile/15E148 Safari/604.1")
-            list.add("Mozilla/5.0 (iPhone; CPU iPhone OS $ios like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/132.0 Mobile/15E148 Safari/605.1.15")
-        }
-        for (cv in chromeVers) {
-            val major = cv.substringBefore('.')
-            list.add("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$cv Safari/537.36")
-            list.add("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$cv Safari/537.36 Edg/$cv")
-            list.add("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:$major.0) Gecko/20100101 Firefox/$major.0")
-            list.add("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$cv Safari/537.36")
-            list.add("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$cv Safari/537.36")
-        }
-        list.addAll(
-            listOf(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15",
-                "Mozilla/5.0 (iPad; CPU OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1",
-                "Mozilla/5.0 (iPad; CPU OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1"
-            )
-        )
         list.distinct()
     }
 
     private fun isModernUserAgent(ua: String): Boolean {
         val obsoleteMarkers = listOf(
             "MSIE", "Trident", "Opera/9", "Presto", "BlackBerry", "Symbian",
-            "Windows NT 5.", "Windows NT 6.0", "Windows NT 6.1", "Windows NT 6.2", "Windows NT 6.3",
+            "; wv", "Version/4.0",
+            "Windows NT", "Macintosh", "X11; Linux", "iPhone", "iPad",
             "Android 4.", "Android 5.", "Android 6.", "Android 7.", "Android 8.", "Android 9."
         )
         if (obsoleteMarkers.any { ua.contains(it, ignoreCase = true) }) return false
+        if (!ua.contains("Android", ignoreCase = true) || !ua.contains("Mobile", ignoreCase = true)) return false
         val chromeMatch = Regex("""Chrome/(\d+)""").find(ua)?.groupValues?.getOrNull(1)?.toIntOrNull()
-        if (chromeMatch != null && chromeMatch < 110) return false
-        val ffMatch = Regex("""Firefox/(\d+)""").find(ua)?.groupValues?.getOrNull(1)?.toIntOrNull()
-        if (ffMatch != null && ffMatch < 115) return false
-        val iosMatch = Regex("""(?:iPhone OS|CPU OS) (\d+)_""").find(ua)?.groupValues?.getOrNull(1)?.toIntOrNull()
-        if (iosMatch != null && iosMatch < 15) return false
-        return chromeMatch != null || ffMatch != null || iosMatch != null || ua.contains("Version/17.") || ua.contains("Version/18.")
+        return chromeMatch != null && chromeMatch >= 115
     }
 
     private val uaLock = Any()

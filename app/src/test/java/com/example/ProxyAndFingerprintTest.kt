@@ -128,7 +128,7 @@ class ProxyAndFingerprintTest {
             FingerprintGenerator.generate(cycleNumber = idx, profileIndex = (idx % 20) + 1).userAgent
         }
         assertEquals(100, generatedUas.toSet().size)
-        assertTrue(generatedUas.none { it.contains("MSIE", ignoreCase = true) || it.contains("Trident", ignoreCase = true) || it.contains("Opera/9") })
+        assertTrue(generatedUas.none { it.contains("MSIE", ignoreCase = true) || it.contains("Trident", ignoreCase = true) || it.contains("Opera/9") || it.contains("; wv", ignoreCase = true) || it.contains("Windows NT", ignoreCase = true) })
     }
 
     @Test
@@ -406,6 +406,7 @@ class ProxyAndFingerprintTest {
         assertTrue(js.contains("AudioBuffer"))
         assertTrue(js.contains("matchMedia"))
         assertTrue(js.contains("RTCPeerConnection"))
+        assertTrue(js.contains("SafePeerConnection"))
         assertTrue(js.contains("Intl.DateTimeFormat"))
 
         val safariFp = chromeFp.copy(

@@ -23,6 +23,7 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
+import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.example.data.CustomCookie
@@ -1329,8 +1330,13 @@ class BrowserSessionManager(
                 setGeolocationEnabled(false)
                 offscreenPreRaster = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                cacheMode = WebSettings.LOAD_NO_CACHE
+                cacheMode = WebSettings.LOAD_DEFAULT
                 userAgentString = fp.userAgent
+            }
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                runCatching {
+                    WebSettingsCompat.setRequestedWithHeaderOriginAllowList(settings, emptySet())
+                }
             }
             runCatching {
                 val cm = CookieManager.getInstance()
@@ -1582,6 +1588,11 @@ class BrowserSessionManager(
 
             var hasUa = false
             var hasCookie = false
+            var hasReferer = false
+            var hasAccept = false
+            var hasSecFetchDest = false
+            var hasSecFetchMode = false
+            var hasSecFetchSite = false
             req.requestHeaders.forEach { (k, v) ->
                 val lower = k.lowercase()
                 if (lower == "accept-encoding" ||
@@ -1596,6 +1607,14 @@ class BrowserSessionManager(
                 }
                 if (lower == "user-agent") hasUa = true
                 if (lower == "cookie") hasCookie = true
+                if (lower == "referer" && v.startsWith("http", ignoreCase = true)) hasReferer = true
+                if (lower == "accept") hasAccept = true
+                if (lower == "sec-fetch-dest") hasSecFetchDest = true
+                if (lower == "sec-fetch-mode") hasSecFetchMode = true
+                if (lower == "sec-fetch-site") hasSecFetchSite = true
+                if (lower == "referer" && !v.startsWith("http", ignoreCase = true)) {
+                    return@forEach
+                }
                 builder.header(k, v)
             }
             if (!hasCookie) {
@@ -1627,6 +1646,16 @@ class BrowserSessionManager(
             }
             val fp = profile.fingerprint
             if (!hasUa) builder.header("User-Agent", fp.userAgent)
+            if (!hasAccept) {
+                builder.header(
+                    "Accept",
+                    if (req.isForMainFrame) {
+                        "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+                    } else {
+                        "*/*"
+                    }
+                )
+            }
             val langPrefix = fp.language.substringBefore('-')
             val acceptLang = if (langPrefix.equals("en", ignoreCase = true)) {
                 "${fp.language},en;q=0.9"
@@ -1637,25 +1666,74 @@ class BrowserSessionManager(
             fp.secChUaHeader?.let { builder.header("Sec-CH-UA", it) }
             fp.secChUaMobileHeader?.let { builder.header("Sec-CH-UA-Mobile", it) }
             fp.secChUaPlatformHeader?.let { builder.header("Sec-CH-UA-Platform", it) }
+
+            val livePageUrl = _sessionState.value.profiles.firstOrNull { it.id == profile.id }?.currentUrl
+                ?: profile.currentUrl
             val trafficRef = profile.trafficSource.referrerUrl
-            if (req.isForMainFrame && !trafficRef.isNullOrBlank() && req.requestHeaders.keys.none { it.equals("Referer", true) }) {
-                builder.header("Referer", trafficRef)
+            if (!hasReferer) {
+                if (req.isForMainFrame && !trafficRef.isNullOrBlank()) {
+                    builder.header("Referer", trafficRef)
+                } else if (!req.isForMainFrame && livePageUrl.startsWith("http", ignoreCase = true)) {
+                    builder.header("Referer", livePageUrl)
+                }
+            }
+
+            val reqPathLower = uri.path?.lowercase().orEmpty()
+            if (!hasSecFetchDest) {
+                val dest = when {
+                    req.isForMainFrame -> "document"
+                    reqPathLower.endsWith(".js") || reqPathLower.endsWith(".mjs") -> "script"
+                    reqPathLower.endsWith(".css") -> "style"
+                    reqPathLower.endsWith(".png") || reqPathLower.endsWith(".jpg") ||
+                        reqPathLower.endsWith(".jpeg") || reqPathLower.endsWith(".webp") ||
+                        reqPathLower.endsWith(".gif") || reqPathLower.endsWith(".svg") -> "image"
+                    reqPathLower.endsWith(".html") || reqPathLower.endsWith(".htm") -> "iframe"
+                    else -> "empty"
+                }
+                builder.header("Sec-Fetch-Dest", dest)
+            }
+            if (!hasSecFetchMode) {
+                builder.header("Sec-Fetch-Mode", if (req.isForMainFrame) "navigate" else "no-cors")
+            }
+            if (!hasSecFetchSite) {
+                val pageHost = runCatching { livePageUrl.toHttpUrl().host }.getOrNull()
+                val reqHost = uri.host
+                val site = when {
+                    req.isForMainFrame && trafficRef.isNullOrBlank() -> "none"
+                    pageHost != null && reqHost != null && pageHost.equals(reqHost, ignoreCase = true) -> "same-origin"
+                    pageHost != null && reqHost != null &&
+                        extractRegistrableDomain(pageHost) == extractRegistrableDomain(reqHost) -> "same-site"
+                    else -> "cross-site"
+                }
+                builder.header("Sec-Fetch-Site", site)
             }
 
             client.newCall(builder.build()).execute().use { resp ->
                 runCatching {
                     val cm = CookieManager.getInstance()
-                    val finalUrlStr = resp.request.url.toString()
-                    resp.headers("Set-Cookie").forEach { setCookie ->
-                        val cookieName = setCookie.substringBefore('=').trim()
-                        if (cookieName.isNotEmpty() && !isAnalyticsVisitorCookieName(cookieName)) {
-                            cm.setCookie(finalUrlStr, setCookie)
+                    var wroteCookies = false
+                    generateSequence(resp) { it.priorResponse }.forEach { hop ->
+                        val hopUrl = hop.request.url.toString()
+                        hop.headers("Set-Cookie").forEach { setCookie ->
+                            val cookieName = setCookie.substringBefore('=').trim()
+                            if (cookieName.isNotEmpty() && !isAnalyticsVisitorCookieName(cookieName)) {
+                                cm.setCookie(hopUrl, setCookie)
+                                wroteCookies = true
+                            }
                         }
                     }
+                    if (wroteCookies) cm.flush()
+                }
+
+                // If Cloudflare/WAF challenges OkHttp TLS on a subresource script/iframe, let Chromium load it natively
+                if (!req.isForMainFrame && (resp.code == 403 || resp.code == 503)) {
+                    return@use null
                 }
 
                 val finalUrl = resp.request.url
-                if (req.isForMainFrame &&
+                val respCtLower = resp.header("Content-Type")?.lowercase().orEmpty()
+                val isHtmlNavigation = req.isForMainFrame || respCtLower.contains("text/html")
+                if (isHtmlNavigation &&
                     (!finalUrl.host.equals(uri.host, ignoreCase = true) ||
                         !finalUrl.scheme.equals(uri.scheme, ignoreCase = true))
                 ) {
