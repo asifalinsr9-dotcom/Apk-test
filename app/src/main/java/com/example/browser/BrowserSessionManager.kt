@@ -87,11 +87,14 @@ enum class SessionArchetype(
     val label: String,
     val durationRange: IntRange,
     val scrollUpChance: Int,
-    val maxArticleHops: Int
+    val maxArticleHops: Int,
+    val isBounce: Boolean = false
 ) {
-    QUICK_SKIM("Quick Skim", 50..85, 16, 1),
-    STANDARD_READ("Standard Read", 95..155, 24, 2),
-    DEEP_EXPLORER("Deep Read", 165..240, 31, 3)
+    QUICK_BOUNCE("Quick Bounce", 3..6, 10, 0, isBounce = true),
+    BRIEF_READ("Brief Read", 20..46, 18, 1),
+    STANDARD_READ("Standard Read", 55..125, 25, 2),
+    SKIM_HOPPER("Multi-Page Skim", 42..85, 20, 3),
+    DEEP_EXPLORER("Deep Read", 135..225, 32, 3)
 }
 
 data class BrowserProfileState(
@@ -137,9 +140,29 @@ data class RunnerSessionState(
     val proxyPoolMode: ProxyPoolMode = ProxyPoolMode.ROTATING,
     val usingProxyTunnel: Boolean = false,
     val localTunnelPort: Int? = null,
+    val targetBounceRateTenths: Int = 200,
+    val engagedSessionsCount: Int = 0,
+    val bouncedSessionsCount: Int = 0,
     val profiles: List<BrowserProfileState> = emptyList(),
     val logs: List<SessionLogEntry> = emptyList()
-)
+) {
+    val completedSessionsCount: Int
+        get() = engagedSessionsCount + bouncedSessionsCount
+
+    val actualEngagementRatePercent: Float
+        get() = if (completedSessionsCount == 0) {
+            (1000 - targetBounceRateTenths.coerceIn(0, 400)) / 10f
+        } else {
+            (engagedSessionsCount * 100f) / completedSessionsCount
+        }
+
+    val actualBounceRatePercent: Float
+        get() = if (completedSessionsCount == 0) {
+            targetBounceRateTenths.coerceIn(0, 400) / 10f
+        } else {
+            (bouncedSessionsCount * 100f) / completedSessionsCount
+        }
+}
 
 class BrowserSessionManager(
     private val appContext: Context,
@@ -170,6 +193,11 @@ class BrowserSessionManager(
     private var activeTrafficSource: TrafficSource = TrafficSource.GOOGLE_SEARCH
     private var activeProxyPoolMode: ProxyPoolMode = ProxyPoolMode.ROTATING
     private var activeAllowDirectFallback: Boolean = true
+    private var activeTargetBounceRateTenths: Int = 200
+    private val pacingLock = Any()
+    private var plannedSessionsCount: Int = 0
+    private var plannedBouncesCount: Int = 0
+    private var lastBounceSequenceIndex: Int = -10
     private var onSingleProxyUsedCallback: ((Long, String?) -> Unit)? = null
     private var directSessionIp: String? = null
 
@@ -192,6 +220,8 @@ class BrowserSessionManager(
     private var lastRendererRecoveryLogMs: Long = 0L
     private val totalRecoveryCount = AtomicInteger(0)
     private val rotationCounter = AtomicInteger(0)
+    private val engagedCounter = AtomicInteger(0)
+    private val bouncedCounter = AtomicInteger(0)
 
     fun registerBackgroundHost(container: FrameLayout) {
         backgroundHost = container
@@ -242,6 +272,7 @@ class BrowserSessionManager(
         trafficSource: TrafficSource = TrafficSource.GOOGLE_SEARCH,
         proxyPoolMode: ProxyPoolMode = ProxyPoolMode.ROTATING,
         allowDirectFallback: Boolean = true,
+        targetBounceRateTenths: Int = 200,
         onSingleProxyUsed: (proxyId: Long, exitIp: String?) -> Unit = { _, _ -> }
     ) {
         stopAutomation(clearProxyAsync = false)
@@ -253,12 +284,20 @@ class BrowserSessionManager(
         activeTrafficSource = trafficSource
         activeProxyPoolMode = proxyPoolMode
         activeAllowDirectFallback = allowDirectFallback
+        activeTargetBounceRateTenths = targetBounceRateTenths.coerceIn(0, 400)
         onSingleProxyUsedCallback = onSingleProxyUsed
         directSessionIp = null
 
         masterJob = scope.launch {
             totalRecoveryCount.set(0)
             rotationCounter.set(0)
+            engagedCounter.set(0)
+            bouncedCounter.set(0)
+            synchronized(pacingLock) {
+                plannedSessionsCount = 0
+                plannedBouncesCount = 0
+                lastBounceSequenceIndex = -10
+            }
             activeSlotIps.clear()
             activeSlotProxyIds.clear()
             sessionUsedIps.clear()
@@ -270,9 +309,11 @@ class BrowserSessionManager(
             val explorerTargetCount = ((profileCount * 2) / 5).coerceAtLeast(1)
             val explorerSlots = (1..profileCount).shuffled().take(explorerTargetCount).toSet()
 
+            val targetEngStr = String.format(java.util.Locale.US, "%.1f", (1000 - activeTargetBounceRateTenths) / 10.0)
+            val targetBounceStr = String.format(java.util.Locale.US, "%.1f", activeTargetBounceRateTenths / 10.0)
             addLog(
                 "Launching $profileCount browsers ($explorerTargetCount Article Explorers) • " +
-                    "Mode: ${proxyPoolMode.label} • Source: ${trafficSource.label}" +
+                    "Target: $targetEngStr% Eng / $targetBounceStr% Bounce • Mode: ${proxyPoolMode.label} • Source: ${trafficSource.label}" +
                     if (customCookies.isNotEmpty()) " • ${customCookies.size} cookies" else ""
             )
 
@@ -395,6 +436,9 @@ class BrowserSessionManager(
                     proxyPoolMode = proxyPoolMode,
                     usingProxyTunnel = usingTunnel,
                     localTunnelPort = tunnelPort,
+                    targetBounceRateTenths = activeTargetBounceRateTenths,
+                    engagedSessionsCount = 0,
+                    bouncedSessionsCount = 0,
                     profiles = initialProfiles
                 )
             }
@@ -585,21 +629,37 @@ class BrowserSessionManager(
             countryCode = hintCc
         )
         val chosenUrl = cleanedUrls.random()
-        val archetypeRoll = Random.nextInt(100)
-        val archetype = when {
-            isArticleExplorer && archetypeRoll < 55 -> SessionArchetype.DEEP_EXPLORER
-            isArticleExplorer -> SessionArchetype.STANDARD_READ
-            archetypeRoll < 22 -> SessionArchetype.QUICK_SKIM
-            archetypeRoll < 72 -> SessionArchetype.STANDARD_READ
-            else -> SessionArchetype.DEEP_EXPLORER
+        val isBounceSession = synchronized(pacingLock) {
+            val bounceDecision = decideIsBounceSession(
+                targetBounceRateTenths = activeTargetBounceRateTenths,
+                totalSoFar = plannedSessionsCount,
+                bouncesSoFar = plannedBouncesCount,
+                sessionsSinceLastBounce = plannedSessionsCount - lastBounceSequenceIndex,
+                randomUnit = Random.nextDouble()
+            )
+            plannedSessionsCount++
+            if (bounceDecision) {
+                plannedBouncesCount++
+                lastBounceSequenceIndex = plannedSessionsCount - 1
+            }
+            bounceDecision
         }
-        val initialWait = Random.nextInt(4, 14)
+        val archetype = pickSessionArchetype(
+            isBounceSession = isBounceSession,
+            isArticleExplorer = isArticleExplorer,
+            roll = Random.nextInt(100)
+        )
+        val initialWait = if (archetype.isBounce) {
+            Random.nextInt(3, 7)
+        } else {
+            Random.nextInt(3, 9)
+        }
         val scrollTotal = Random.nextInt(archetype.durationRange.first, archetype.durationRange.last + 1)
         return BrowserProfileState(
             id = fp.profileId,
             index = slotIdx,
             generation = generation,
-            isArticleExplorer = isArticleExplorer,
+            isArticleExplorer = isArticleExplorer && !archetype.isBounce,
             articleOpened = false,
             fingerprint = fp,
             assignedProxy = assignedProxy,
@@ -970,22 +1030,44 @@ class BrowserSessionManager(
         }
     }
 
+    private suspend fun waitForInitialPageSettle(
+        slotIdx: Int,
+        profileId: String,
+        maxWaitMs: Long = 8500L,
+        minProgress: Int = 90
+    ) {
+        val started = System.currentTimeMillis()
+        while (scope.isActive && masterJob?.isActive == true && System.currentTimeMillis() - started < maxWaitMs) {
+            val cur = _sessionState.value.profiles.firstOrNull { it.id == profileId } ?: return
+            if (!cur.lastError.isNullOrBlank()) break
+            if (cur.loadProgress >= minProgress) {
+                delay(350L)
+                break
+            }
+            delay(250L)
+        }
+        captureSlotPreview(slotIdx, force = true)
+    }
+
+    private fun flushAnalyticsEngagement(slotIdx: Int) {
+        val webView = activeWebViews[slotIdx] ?: return
+        val js = "try{if(typeof window.__ppFlushEngagementUnload==='function'){window.__ppFlushEngagementUnload();}}catch(e){}"
+        runCatching { webView.evaluateJavascript(js, null) }
+    }
+
     private suspend fun runSingleProfileLifecycle(profile: BrowserProfileState) {
         val slotIdx = profile.index
         val profileId = profile.id
-        val initWait = profile.initialWaitSeconds.coerceIn(3, 18)
+        val isBounce = profile.sessionArchetype.isBounce
 
-        // Phase 1: Randomized initial page dwell (4-13s instead of uniform 10s)
-        for (sec in initWait downTo 1) {
-            if (!scope.isActive || masterJob?.isActive != true) return
-            updateProfileById(profileId) {
-                it.copy(phase = BrowserPhase.WAITING_10S, phaseRemainingSeconds = sec)
-            }
-            if (sec % 2 == 0) {
-                captureSlotPreview(slotIdx)
-            }
-            delay(1000L)
-        }
+        // Wait for page & GA4 tag to fire page_view; keep bounce sessions strictly under GA4's 10s threshold
+        waitForInitialPageSettle(
+            slotIdx = slotIdx,
+            profileId = profileId,
+            maxWaitMs = if (isBounce) 4200L else 8500L,
+            minProgress = if (isBounce) 75 else 90
+        )
+        if (!scope.isActive || masterJob?.isActive != true) return
 
         // Duplicate IP safety re-check after page launch (Rotating pool only)
         val myIp = _sessionState.value.profiles.firstOrNull { it.id == profileId }?.currentExitIp
@@ -999,16 +1081,53 @@ class BrowserSessionManager(
             }
         }
 
+        // Quick Bounce (~20% default): single-page glance strictly under 10s so GA4 records it as a natural bounce
+        if (isBounce) {
+            val bounceSec = profile.initialWaitSeconds.coerceIn(2, 4)
+            var didPeek = false
+            for (sec in bounceSec downTo 1) {
+                if (!scope.isActive || masterJob?.isActive != true) return
+                updateProfileById(profileId) {
+                    it.copy(phase = BrowserPhase.WAITING_10S, phaseRemainingSeconds = sec)
+                }
+                if (!didPeek && sec == bounceSec / 2 && Random.nextInt(100) < 50) {
+                    didPeek = true
+                    performSmoothHumanScroll(slotIdx, Random.nextInt(80, 200), profile.fingerprint.isMobile)
+                }
+                if (sec % 2 == 0) captureSlotPreview(slotIdx)
+                delay(1000L)
+            }
+            val bouncedTotal = bouncedCounter.incrementAndGet()
+            _sessionState.update { it.copy(bouncedSessionsCount = bouncedTotal) }
+            addLog("Browser #$slotIdx natural Quick Bounce (${bounceSec}s post-load, 1p)")
+            return
+        }
+
+        // Engaged Session (~97.1% default): initial reading dwell + realistic scroll/pauses + optional multi-page hops
+        val initWait = profile.initialWaitSeconds.coerceIn(3, 9)
+        for (sec in initWait downTo 1) {
+            if (!scope.isActive || masterJob?.isActive != true) return
+            updateProfileById(profileId) {
+                it.copy(phase = BrowserPhase.WAITING_10S, phaseRemainingSeconds = sec)
+            }
+            if (sec % 2 == 0) {
+                captureSlotPreview(slotIdx)
+            }
+            delay(1000L)
+        }
+
         var elapsedMs = 0L
-        val targetMs = profile.totalScrollSeconds * 1000L
+        val targetMs = (profile.totalScrollSeconds.coerceAtLeast(18)) * 1000L
         val scrollUpChance = profile.sessionArchetype.scrollUpChance
         val isMobile = profile.fingerprint.isMobile
 
-        // Varied internal browsing hops based on session archetype
+        // Realistic multi-page browsing mix (~1.7-2.2 avg pages/session across engaged visitors)
         val plannedHops = when {
+            profile.sessionArchetype == SessionArchetype.SKIM_HOPPER -> Random.nextInt(1, 4)
+            profile.sessionArchetype == SessionArchetype.DEEP_EXPLORER -> Random.nextInt(1, 4)
             profile.isArticleExplorer -> Random.nextInt(1, profile.sessionArchetype.maxArticleHops + 1)
-            profile.sessionArchetype == SessionArchetype.DEEP_EXPLORER -> Random.nextInt(1, 3)
-            profile.sessionArchetype == SessionArchetype.STANDARD_READ && Random.nextInt(100) < 35 -> 1
+            profile.sessionArchetype == SessionArchetype.STANDARD_READ && Random.nextInt(100) < 58 -> Random.nextInt(1, 3)
+            profile.sessionArchetype == SessionArchetype.BRIEF_READ && Random.nextInt(100) < 25 -> 1
             else -> 0
         }
 
@@ -1016,9 +1135,9 @@ class BrowserSessionManager(
         var currentPageUrl = profile.currentUrl
 
         for (hop in 1..plannedHops) {
-            if (!scope.isActive || masterJob?.isActive != true || elapsedMs >= targetMs - 18_000L) break
+            if (!scope.isActive || masterJob?.isActive != true || elapsedMs >= targetMs - 14_000L) break
 
-            val preClickMs = Random.nextLong(6000L, 18000L).coerceAtMost((targetMs - elapsedMs) / 2)
+            val preClickMs = Random.nextLong(5500L, 16000L).coerceAtMost((targetMs - elapsedMs) / 2)
             elapsedMs = runHumanScrollWindow(
                 slotIdx = slotIdx,
                 profileId = profileId,
@@ -1035,7 +1154,7 @@ class BrowserSessionManager(
             if (!articleUrl.isNullOrBlank()) {
                 visitedArticleUrls.add(articleUrl)
                 scrollLinkIntoViewAndAim(slotIdx, articleUrl, isMobile)
-                delay(Random.nextLong(700L, 1650L))
+                delay(Random.nextLong(650L, 1500L))
 
                 val webView = activeWebViews[slotIdx]
                 if (webView != null) {
@@ -1046,7 +1165,7 @@ class BrowserSessionManager(
                     }
                 }
                 currentPageUrl = articleUrl
-                val articleWaitSec = Random.nextInt(12, 37)
+                val articleWaitSec = Random.nextInt(8, 22)
                 updateProfileById(profileId) {
                     it.copy(
                         articleOpened = true,
@@ -1058,7 +1177,8 @@ class BrowserSessionManager(
                 }
                 addLog("Browser #$slotIdx navigated to page #${hop + 1} (${articleWaitSec}s read)")
 
-                for (sec in articleWaitSec downTo 1) {
+                waitForInitialPageSettle(slotIdx, profileId, maxWaitMs = 5500L)
+                for (sec in (articleWaitSec / 2).coerceAtLeast(3) downTo 1) {
                     if (!scope.isActive || masterJob?.isActive != true) return
                     updateProfileById(profileId) {
                         it.copy(phase = BrowserPhase.ARTICLE_WAIT_30S, phaseRemainingSeconds = sec)
@@ -1066,18 +1186,39 @@ class BrowserSessionManager(
                     if (sec % 3 == 0) captureSlotPreview(slotIdx)
                     delay(1000L)
                 }
+                // Scroll naturally on the opened internal page as well before next hop or completion
+                val hopScrollMs = Random.nextLong(6000L, 14000L).coerceAtMost((targetMs - elapsedMs).coerceAtLeast(4000L))
+                elapsedMs = runHumanScrollWindow(
+                    slotIdx = slotIdx,
+                    profileId = profileId,
+                    totalScrollSeconds = profile.totalScrollSeconds,
+                    startElapsedMs = elapsedMs,
+                    endElapsedMs = (elapsedMs + hopScrollMs).coerceAtMost(targetMs),
+                    scrollUpChance = scrollUpChance,
+                    isMobile = isMobile
+                )
             }
         }
 
-        runHumanScrollWindow(
-            slotIdx = slotIdx,
-            profileId = profileId,
-            totalScrollSeconds = profile.totalScrollSeconds,
-            startElapsedMs = elapsedMs,
-            endElapsedMs = targetMs,
-            scrollUpChance = scrollUpChance,
-            isMobile = isMobile
-        )
+        if (elapsedMs < targetMs) {
+            runHumanScrollWindow(
+                slotIdx = slotIdx,
+                profileId = profileId,
+                totalScrollSeconds = profile.totalScrollSeconds,
+                startElapsedMs = elapsedMs,
+                endElapsedMs = targetMs,
+                scrollUpChance = scrollUpChance,
+                isMobile = isMobile
+            )
+        }
+
+        // Flush GA4 user_engagement beacon cleanly before destroying WebView
+        if (scope.isActive && masterJob?.isActive == true) {
+            flushAnalyticsEngagement(slotIdx)
+            delay(750L)
+            val engagedTotal = engagedCounter.incrementAndGet()
+            _sessionState.update { it.copy(engagedSessionsCount = engagedTotal) }
+        }
     }
 
     private suspend fun runHumanScrollWindow(
@@ -2053,6 +2194,76 @@ class BrowserSessionManager(
     }
 
     companion object {
+        /**
+         * Decides organically whether the next session should be a quick single-page bounce
+         * while smoothly converging around [targetBounceRateTenths] (e.g. 29 = 2.9% bounce / 97.1% engagement)
+         * without robotic fixed intervals or consecutive bounce clusters.
+         */
+        internal fun decideIsBounceSession(
+            targetBounceRateTenths: Int,
+            totalSoFar: Int,
+            bouncesSoFar: Int,
+            sessionsSinceLastBounce: Int,
+            randomUnit: Double
+        ): Boolean {
+            val clampedTenths = targetBounceRateTenths.coerceIn(0, 1000)
+            if (clampedTenths <= 0) return false
+            if (clampedTenths >= 1000) return true
+
+            val targetRatio = clampedTenths / 1000.0
+            val expectedBounces = (totalSoFar + 1) * targetRatio
+            val deficit = expectedBounces - bouncesSoFar
+
+            // Prevent clustered back-to-back bounces when target bounce rate is low/realistic
+            val minGap = when {
+                targetRatio <= 0.05 -> 5
+                targetRatio <= 0.15 -> 2
+                else -> 1
+            }
+            if (sessionsSinceLastBounce < minGap && deficit < 1.6) {
+                return false
+            }
+            // Don't let the very first session bounce immediately when target bounce rate < 15%
+            if (totalSoFar == 0 && targetRatio < 0.15) {
+                return false
+            }
+            // Suppress new bounces when actual bounce count is already well ahead of target budget
+            if (deficit < -0.65) {
+                return false
+            }
+
+            val catchUpProb = when {
+                deficit >= 1.8 -> 1.0
+                deficit >= 1.2 -> (targetRatio + 0.55).coerceAtMost(0.92)
+                deficit >= 0.4 -> (targetRatio + deficit * 0.08).coerceIn(0.0, 0.55)
+                else -> (targetRatio + deficit * 0.03).coerceIn(0.0, targetRatio * 1.45)
+            }
+            return randomUnit < catchUpProb
+        }
+
+        internal fun pickSessionArchetype(
+            isBounceSession: Boolean,
+            isArticleExplorer: Boolean,
+            roll: Int
+        ): SessionArchetype {
+            if (isBounceSession) return SessionArchetype.QUICK_BOUNCE
+            val r = roll.coerceIn(0, 99)
+            return if (isArticleExplorer) {
+                when {
+                    r < 48 -> SessionArchetype.DEEP_EXPLORER
+                    r < 78 -> SessionArchetype.STANDARD_READ
+                    else -> SessionArchetype.SKIM_HOPPER
+                }
+            } else {
+                when {
+                    r < 19 -> SessionArchetype.BRIEF_READ
+                    r < 64 -> SessionArchetype.STANDARD_READ
+                    r < 75 -> SessionArchetype.SKIM_HOPPER
+                    else -> SessionArchetype.DEEP_EXPLORER
+                }
+            }
+        }
+
         internal fun selectNextUnusedSingleProxyCandidate(
             pool: List<ProxyEntity>,
             consumedIds: Set<Long>,

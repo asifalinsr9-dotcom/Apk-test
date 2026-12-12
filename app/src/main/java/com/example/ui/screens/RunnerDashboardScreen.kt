@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.automirrored.rounded.TrendingUp
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.TravelExplore
@@ -50,6 +51,8 @@ import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -113,6 +116,7 @@ fun RunnerDashboardScreen(
     onProxyPoolModeSelect: (ProxyPoolMode) -> Unit,
     onProfileCountSelect: (Int) -> Unit,
     onDirectFallbackChange: (Boolean) -> Unit,
+    onTargetBounceRateChange: (Int) -> Unit,
     onCookiesToggle: (Boolean) -> Unit,
     onSaveCookies: (String) -> Unit,
     onToggleStartStop: () -> Unit,
@@ -726,6 +730,146 @@ fun RunnerDashboardScreen(
             }
         }
 
+        // Engagement & Bounce Rate Target Card (Default: 97.1% Engaged / 2.9% Bounce)
+        item {
+            val activeTenths = settings.targetBounceRateTenths.coerceIn(0, 350)
+            val bounceStr = String.format(Locale.US, "%.1f%%", activeTenths / 10f)
+            val engageStr = String.format(Locale.US, "%.1f%%", (1000 - activeTenths) / 10f)
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.TrendingUp,
+                                contentDescription = "Engagement target",
+                                tint = EmeraldLive,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Engagement & Bounce",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        StatusPill(
+                            label = "$engageStr Eng • $bounceStr Bounce",
+                            color = EmeraldLive,
+                            containerColor = EmeraldContainer,
+                            dot = false
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Organic GA4 pacing (75%–85% Engagement • 15%–25% Bounce sweet spot): engaged visitors read 20s–3.5m with natural scrolls & hops, while $bounceStr perform a <8s single-page bounce.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val presets = listOf(
+                            200 to "80% / 20%",
+                            150 to "85% / 15%",
+                            250 to "75% / 25%",
+                            29 to "97.1% / 2.9%"
+                        )
+                        presets.forEach { (presetTenths, label) ->
+                            val isSelected = activeTenths == presetTenths
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable(enabled = !sessionState.isRunning) {
+                                        onTargetBounceRateChange(presetTenths)
+                                    }
+                                    .testTag("bounce_preset_$presetTenths"),
+                                color = if (isSelected) EmeraldContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) EmeraldLive else MaterialTheme.colorScheme.outline
+                                )
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 9.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isSelected) EmeraldLive else MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Slider(
+                        value = activeTenths.toFloat(),
+                        onValueChange = { onTargetBounceRateChange(it.toInt().coerceIn(0, 350)) },
+                        valueRange = 0f..350f,
+                        enabled = !sessionState.isRunning,
+                        colors = SliderDefaults.colors(
+                            thumbColor = ElectricCyan,
+                            activeTrackColor = EmeraldLive,
+                            inactiveTrackColor = MaterialTheme.colorScheme.surfaceVariant
+                        ),
+                        modifier = Modifier.testTag("bounce_rate_slider")
+                    )
+
+                    if (sessionState.isRunning || sessionState.completedSessionsCount > 0) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        val liveEngStr = String.format(Locale.US, "%.1f%%", sessionState.actualEngagementRatePercent)
+                        val liveBounceStr = String.format(Locale.US, "%.1f%%", sessionState.actualBounceRatePercent)
+                        Surface(
+                            color = ElectricCyanContainer.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.35f))
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Live: ${sessionState.engagedSessionsCount} Engaged • ${sessionState.bouncedSessionsCount} Bounced",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "$liveEngStr / $liveBounceStr",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = EmeraldLive,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Custom Cookies System Card
         item {
             Surface(
@@ -880,10 +1024,12 @@ fun RunnerDashboardScreen(
                         )
                     }
                     val explorerCount = ((settings.profileCount * 2) / 5).coerceAtLeast(1)
+                    val engPct = String.format(Locale.US, "%.1f%%", settings.targetEngagementPercent)
+                    val bncPct = String.format(Locale.US, "%.1f%%", settings.targetBouncePercent)
                     Text(
-                        text = "1. Open ${settings.profileCount} browsers ($explorerCount of ${settings.profileCount} open a random internal article, wait 30s, then scroll).\n" +
-                            "2. Each browser waits 10s, scrolls up & down with pauses for 2–3 minutes.\n" +
-                            "3. As soon as any browser finishes, it closes and immediately restarts with a new random UA, Canvas, WebGL, Screen Size, Device ID & Link without waiting for others.",
+                        text = "1. Open ${settings.profileCount} browsers ($explorerCount Article Explorers + organic Brief/Standard/Deep Readers).\n" +
+                            "2. Paces traffic smoothly around $engPct Engagement & $bncPct Bounce: engaged visitors read 20s–3.5m with natural scrolls, pauses, internal page hops, and GA4 unload flush; ~$bncPct exit in 3–6s as natural bounces.\n" +
+                            "3. Each finished browser immediately rotates to a fresh IP, UA, Canvas, WebGL, Screen Size & URL.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

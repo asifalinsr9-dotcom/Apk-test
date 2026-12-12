@@ -446,7 +446,10 @@ private fun BrowserProfileCard(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 FingerprintChip("Source: ${profile.trafficSource.label}", highlightColor = ElectricCyan)
-                FingerprintChip("${profile.sessionArchetype.label} (${profile.pagesVisitedCount}p)")
+                FingerprintChip(
+                    text = "${profile.sessionArchetype.label} (${profile.pagesVisitedCount}p)",
+                    highlightColor = if (profile.sessionArchetype.isBounce) AmberPulse else EmeraldLive
+                )
                 FingerprintChip("TZ: ${fp.timezone.substringAfter('/')} • ${fp.language}")
                 FingerprintChip("Screen: ${fp.screenWidth}x${fp.screenHeight}")
                 FingerprintChip("Canvas: ${fp.canvasHash}")

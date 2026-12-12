@@ -329,13 +329,28 @@ data class BrowserFingerprint(
               def(Navigator.prototype, 'webdriver', () => false);
               $uaDataSpoofJs
 
-              // Ensure analytics trackers treat every active in-app browser as foreground & visible
-              def(Document.prototype, 'hidden', () => false);
-              def(Document.prototype, 'visibilityState', () => 'visible');
-              def(Document.prototype, 'webkitHidden', () => false);
-              def(Document.prototype, 'webkitVisibilityState', () => 'visible');
+              // Ensure analytics trackers treat every active in-app browser as foreground & visible,
+              // then allow clean hidden/pagehide transition when an engaged session finishes so GA4 flushes user_engagement.
+              let __ppAllowHidden = false;
+              def(Document.prototype, 'hidden', () => __ppAllowHidden);
+              def(Document.prototype, 'visibilityState', () => (__ppAllowHidden ? 'hidden' : 'visible'));
+              def(Document.prototype, 'webkitHidden', () => __ppAllowHidden);
+              def(Document.prototype, 'webkitVisibilityState', () => (__ppAllowHidden ? 'hidden' : 'visible'));
               try {
-                Document.prototype.hasFocus = function() { return true; };
+                Document.prototype.hasFocus = function() { return !__ppAllowHidden; };
+              } catch (e) {}
+              try {
+                Object.defineProperty(window, '__ppFlushEngagementUnload', {
+                  value: function() {
+                    try {
+                      __ppAllowHidden = true;
+                      document.dispatchEvent(new Event('visibilitychange'));
+                      window.dispatchEvent(new Event('pagehide'));
+                    } catch (e) {}
+                  },
+                  enumerable: false,
+                  configurable: true
+                });
               } catch (e) {}
 
               $referrerOverrideJs

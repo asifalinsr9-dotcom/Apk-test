@@ -463,4 +463,80 @@ class ProxyAndFingerprintTest {
         assertEquals("Europe/Amsterdam", parsedGeojs.timezone)
         assertEquals(true, parsedGeojs.isHosting)
     }
+
+    @Test
+    fun bounceRatePacing_maintainsRealisticOrganicSweetSpotAnd29TenthsTarget() {
+        val defaultSettings = com.example.data.RunnerSettings()
+        assertEquals(200, defaultSettings.targetBounceRateTenths)
+        assertEquals(20.0f, defaultSettings.targetBouncePercent, 0.01f)
+        assertEquals(80.0f, defaultSettings.targetEngagementPercent, 0.01f)
+
+        // 1. Default Organic Sweet Spot (20% Bounce / 80% Engagement -> strictly inside 15%-25% bounce / 75%-85% engagement)
+        val rngSweet = kotlin.random.Random(20261211)
+        var sweetBounces = 0
+        var sweetLastIdx = -10
+        for (i in 0 until 1000) {
+            val isBounce = com.example.browser.BrowserSessionManager.decideIsBounceSession(
+                targetBounceRateTenths = 200,
+                totalSoFar = i,
+                bouncesSoFar = sweetBounces,
+                sessionsSinceLastBounce = i - sweetLastIdx,
+                randomUnit = rngSweet.nextDouble()
+            )
+            if (isBounce) {
+                sweetBounces++
+                sweetLastIdx = i
+            }
+        }
+        assertTrue("Expected sweet-spot bounces inside 150..250/1000 (15%-25%), got $sweetBounces", sweetBounces in 185..215)
+
+        // 2. Ultra-low 2.9% Bounce / 97.1% Engagement preset
+        val rngLow = kotlin.random.Random(20261211)
+        var bounces = 0
+        var lastBounceIdx = -10
+        var minGapObserved = Int.MAX_VALUE
+        val totalRuns = 1000
+
+        for (i in 0 until totalRuns) {
+            val isBounce = com.example.browser.BrowserSessionManager.decideIsBounceSession(
+                targetBounceRateTenths = 29,
+                totalSoFar = i,
+                bouncesSoFar = bounces,
+                sessionsSinceLastBounce = i - lastBounceIdx,
+                randomUnit = rngLow.nextDouble()
+            )
+            if (isBounce) {
+                if (lastBounceIdx >= 0) {
+                    minGapObserved = minOf(minGapObserved, i - lastBounceIdx)
+                }
+                bounces++
+                lastBounceIdx = i
+            }
+        }
+
+        // Over 1000 sessions, 2.9% bounce = ~29 bounces (97.1% engagement), no back-to-back bounce clusters
+        assertTrue("Expected bounces around 29/1000, got $bounces", bounces in 25..33)
+        assertTrue("Expected natural spacing >= 5 sessions between bounces, got $minGapObserved", minGapObserved >= 5)
+
+        val bounceArch = com.example.browser.BrowserSessionManager.pickSessionArchetype(
+            isBounceSession = true,
+            isArticleExplorer = true,
+            roll = 10
+        )
+        assertEquals(com.example.browser.SessionArchetype.QUICK_BOUNCE, bounceArch)
+        assertTrue(bounceArch.isBounce)
+        assertEquals(0, bounceArch.maxArticleHops)
+
+        val engagedArch = com.example.browser.BrowserSessionManager.pickSessionArchetype(
+            isBounceSession = false,
+            isArticleExplorer = false,
+            roll = 40
+        )
+        assertTrue(!engagedArch.isBounce)
+        assertTrue(engagedArch.durationRange.first >= 20)
+
+        val fp = FingerprintGenerator.generate(cycleNumber = 1, profileIndex = 1)
+        val js = fp.buildInjectionScript(isolateStorage = true)
+        assertTrue(js.contains("__ppFlushEngagementUnload"))
+    }
 }

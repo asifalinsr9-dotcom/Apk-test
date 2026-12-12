@@ -104,6 +104,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun selectTargetBounceRateTenths(tenths: Int) {
+        viewModelScope.launch {
+            repository.saveTargetBounceRateTenths(tenths.coerceIn(0, 400))
+        }
+    }
+
     fun setCookiesEnabled(enabled: Boolean) {
         viewModelScope.launch {
             repository.saveCookiesEnabled(enabled)
@@ -394,6 +400,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 trafficSource = currentSettings.trafficSource,
                 proxyPoolMode = mode,
                 allowDirectFallback = currentSettings.allowDirectFallback,
+                targetBounceRateTenths = currentSettings.targetBounceRateTenths,
                 onSingleProxyUsed = { proxyId, exitIp ->
                     pendingLockedSingleIds.add(proxyId)
                     proxies.value.firstOrNull { it.id == proxyId }?.let { entity ->

@@ -26,8 +26,15 @@ data class RunnerSettings(
     val rawCookies: String = "",
     val trafficSource: TrafficSource = TrafficSource.GOOGLE_SEARCH,
     val proxyPoolMode: ProxyPoolMode = ProxyPoolMode.ROTATING,
-    val savedLicenseKey: String = ""
-)
+    val savedLicenseKey: String = "",
+    val targetBounceRateTenths: Int = 200
+) {
+    val targetBouncePercent: Float
+        get() = targetBounceRateTenths.coerceIn(0, 400) / 10f
+
+    val targetEngagementPercent: Float
+        get() = (1000 - targetBounceRateTenths.coerceIn(0, 400)) / 10f
+}
 
 class ProxyRepository(
     private val context: Context,
@@ -42,6 +49,7 @@ class ProxyRepository(
         val TRAFFIC_SOURCE = stringPreferencesKey("traffic_source")
         val PROXY_POOL_MODE = stringPreferencesKey("proxy_pool_mode")
         val SAVED_LICENSE_KEY = stringPreferencesKey("saved_license_key")
+        val TARGET_BOUNCE_RATE_TENTHS = intPreferencesKey("target_bounce_rate_tenths")
     }
 
     val allProxies: Flow<List<ProxyEntity>> = proxyDao.observeAllProxies()
@@ -68,7 +76,8 @@ class ProxyRepository(
                 rawCookies = prefs[Keys.RAW_COOKIES] ?: "",
                 trafficSource = savedSource,
                 proxyPoolMode = savedPoolMode,
-                savedLicenseKey = prefs[Keys.SAVED_LICENSE_KEY] ?: ""
+                savedLicenseKey = prefs[Keys.SAVED_LICENSE_KEY] ?: "",
+                targetBounceRateTenths = (prefs[Keys.TARGET_BOUNCE_RATE_TENTHS] ?: 200).coerceIn(0, 400)
             )
         }
 
@@ -165,6 +174,12 @@ class ProxyRepository(
     suspend fun saveLicenseKey(keyCode: String) {
         context.dataStore.edit { prefs ->
             prefs[Keys.SAVED_LICENSE_KEY] = keyCode
+        }
+    }
+
+    suspend fun saveTargetBounceRateTenths(tenths: Int) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.TARGET_BOUNCE_RATE_TENTHS] = tenths.coerceIn(0, 400)
         }
     }
 }
