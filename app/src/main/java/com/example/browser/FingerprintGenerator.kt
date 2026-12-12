@@ -792,23 +792,68 @@ object FingerprintGenerator {
     )
 
     private val modernGeneratedUserAgents: List<String> by lazy {
+        val chromeVers = listOf(
+            "124.0.0.0", "126.0.0.0", "128.0.0.0", "129.0.0.0",
+            "130.0.0.0", "131.0.0.0", "132.0.0.0", "133.0.0.0", "134.0.0.0"
+        )
+        val firefoxVers = listOf("128.0", "130.0", "132.0", "134.0", "135.0")
+        val list = ArrayList<String>(420)
+
+        // 1. Latest Android Mobile
         val androidModels = listOf(
             "14; SM-S928B", "14; SM-S918B", "14; SM-S921B", "14; SM-A556E", "14; SM-A356B",
-            "13; SM-A546B", "13; SM-G991B", "14; SM-A155F", "14; Pixel 8 Pro", "14; Pixel 8",
-            "14; Pixel 8a", "15; Pixel 9", "15; Pixel 9 Pro", "13; Pixel 7", "13; Pixel 7a",
-            "14; 23127PN0CG", "14; 24030PN60G", "13; 23049PCD8G", "14; CPH2581", "14; CPH2449",
-            "14; V2307", "13; M2101K6G", "14; RMX3771", "14; XQ-DQ54", "13; NE2213"
+            "13; SM-A546B", "14; SM-A155F", "14; Pixel 8 Pro", "14; Pixel 8", "14; Pixel 8a",
+            "15; Pixel 9", "15; Pixel 9 Pro", "13; Pixel 7", "14; 23127PN0CG", "14; 24030PN60G",
+            "14; CPH2581", "14; CPH2449", "14; V2307", "14; RMX3771", "14; XQ-DQ54"
         )
-        val chromeVers = listOf(
-            "122.0.0.0", "124.0.0.0", "125.0.0.0", "126.0.0.0", "127.0.0.0",
-            "128.0.0.0", "129.0.0.0", "130.0.0.0", "131.0.0.0", "132.0.0.0"
-        )
-        val list = ArrayList<String>(260)
         for (model in androidModels) {
             for (cv in chromeVers) {
                 list.add("Mozilla/5.0 (Linux; Android $model) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$cv Mobile Safari/537.36")
             }
         }
+
+        // 2. Latest Windows PC (Chrome, Edge, Firefox)
+        for (cv in chromeVers) {
+            list.add("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$cv Safari/537.36")
+            list.add("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$cv Safari/537.36 Edg/$cv")
+        }
+        for (fv in firefoxVers) {
+            list.add("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:$fv) Gecko/20100101 Firefox/$fv")
+        }
+
+        // 3. Latest macOS / Mac (Chrome, Safari, Firefox)
+        val macOsVersions = listOf("10_15_7", "14_7_2", "15_1_1", "15_2", "15_3")
+        for (cv in chromeVers) {
+            list.add("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$cv Safari/537.36")
+        }
+        val safariPairs = listOf("17.6" to "14_7", "18.0" to "15_0", "18.1" to "15_1", "18.2" to "15_2", "18.3" to "15_3")
+        for ((safVer, osVer) in safariPairs) {
+            list.add("Mozilla/5.0 (Macintosh; Intel Mac OS X $osVer) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/$safVer Safari/605.1.15")
+        }
+        for (fv in firefoxVers) {
+            for (osVer in macOsVersions.take(3)) {
+                list.add("Mozilla/5.0 (Macintosh; Intel Mac OS X $osVer; rv:$fv) Gecko/20100101 Firefox/$fv")
+            }
+        }
+
+        // 4. Latest Linux PC (Chrome, Chromium, Firefox)
+        for (cv in chromeVers) {
+            list.add("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$cv Safari/537.36")
+            list.add("Mozilla/5.0 (X11; Ubuntu; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$cv Safari/537.36")
+        }
+        for (fv in firefoxVers) {
+            list.add("Mozilla/5.0 (X11; Linux x86_64; rv:$fv) Gecko/20100101 Firefox/$fv")
+            list.add("Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:$fv) Gecko/20100101 Firefox/$fv")
+        }
+
+        // 5. Latest iPhone & iPad (iOS Safari & Chrome)
+        val iosVersions = listOf("17_6_1" to "17.6", "18_0" to "18.0", "18_1_1" to "18.1", "18_2" to "18.2", "18_3" to "18.3")
+        for ((iosUnderscore, iosDot) in iosVersions) {
+            list.add("Mozilla/5.0 (iPhone; CPU iPhone OS $iosUnderscore like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/$iosDot Mobile/15E148 Safari/604.1")
+            list.add("Mozilla/5.0 (iPhone; CPU iPhone OS $iosUnderscore like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.134 Mobile/15E148 Safari/604.1")
+            list.add("Mozilla/5.0 (iPad; CPU OS $iosUnderscore like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/$iosDot Mobile/15E148 Safari/604.1")
+        }
+
         list.distinct()
     }
 
@@ -816,13 +861,22 @@ object FingerprintGenerator {
         val obsoleteMarkers = listOf(
             "MSIE", "Trident", "Opera/9", "Presto", "BlackBerry", "Symbian",
             "; wv", "Version/4.0",
-            "Windows NT", "Macintosh", "X11; Linux", "iPhone", "iPad",
-            "Android 4.", "Android 5.", "Android 6.", "Android 7.", "Android 8.", "Android 9."
+            "Windows NT 5.", "Windows NT 6.",
+            "Android 4.", "Android 5.", "Android 6.", "Android 7.", "Android 8.", "Android 9.",
+            "Mac OS X 10_9", "Mac OS X 10_10", "Mac OS X 10_11", "Mac OS X 10_12", "Mac OS X 10_13"
         )
         if (obsoleteMarkers.any { ua.contains(it, ignoreCase = true) }) return false
-        if (!ua.contains("Android", ignoreCase = true) || !ua.contains("Mobile", ignoreCase = true)) return false
-        val chromeMatch = Regex("""Chrome/(\d+)""").find(ua)?.groupValues?.getOrNull(1)?.toIntOrNull()
-        return chromeMatch != null && chromeMatch >= 115
+
+        val chromeMajor = Regex("""Chrome/(\d+)""").find(ua)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (chromeMajor != null) return chromeMajor >= 115
+
+        val firefoxMajor = Regex("""Firefox/(\d+)""").find(ua)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (firefoxMajor != null) return firefoxMajor >= 115
+
+        val safariMajor = Regex("""Version/(\d+)""").find(ua)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (safariMajor != null && ua.contains("Safari/", ignoreCase = true)) return safariMajor >= 16
+
+        return ua.contains("CriOS/1", ignoreCase = true)
     }
 
     private val uaLock = Any()

@@ -124,11 +124,15 @@ class ProxyAndFingerprintTest {
     fun userAgentPool_loadsAll1207AndServesUniqueAgentsPerBrowser() {
         assertEquals(1207, FingerprintGenerator.userAgentPoolSize)
 
-        val generatedUas = (1..100).map { idx ->
+        val generatedUas = (1..250).map { idx ->
             FingerprintGenerator.generate(cycleNumber = idx, profileIndex = (idx % 20) + 1).userAgent
         }
-        assertEquals(100, generatedUas.toSet().size)
-        assertTrue(generatedUas.none { it.contains("MSIE", ignoreCase = true) || it.contains("Trident", ignoreCase = true) || it.contains("Opera/9") || it.contains("; wv", ignoreCase = true) || it.contains("Windows NT", ignoreCase = true) })
+        assertEquals(250, generatedUas.toSet().size)
+        assertTrue(generatedUas.none { it.contains("MSIE", ignoreCase = true) || it.contains("Trident", ignoreCase = true) || it.contains("Opera/9") || it.contains("; wv", ignoreCase = true) })
+        assertTrue("Expected Android UAs", generatedUas.any { it.contains("Android", ignoreCase = true) })
+        assertTrue("Expected Windows PC UAs", generatedUas.any { it.contains("Windows NT 10.0", ignoreCase = true) })
+        assertTrue("Expected Mac UAs", generatedUas.any { it.contains("Macintosh", ignoreCase = true) })
+        assertTrue("Expected Linux UAs", generatedUas.any { it.contains("X11;", ignoreCase = true) && it.contains("Linux", ignoreCase = true) })
     }
 
     @Test
