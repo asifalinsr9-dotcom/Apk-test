@@ -89,21 +89,37 @@ data class BrowserFingerprint(
             try {
               const origRefDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'referrer');
               const nativeRefGetter = origRefDesc && origRefDesc.get ? origRefDesc.get : null;
-              Object.defineProperty(Document.prototype, 'referrer', {
-                get: function() {
-                  try {
-                    const nr = nativeRefGetter ? (nativeRefGetter.call(this) || '') : '';
-                    const curHost = (window.location && window.location.hostname ? window.location.hostname : '').toLowerCase();
-                    if (nr && curHost && nr.toLowerCase().indexOf(curHost) !== -1) {
-                      return nr;
-                    }
-                    return '$escapedReferrer';
-                  } catch (e) {
+              const ppReferrerGetter = function() {
+                try {
+                  const b = window.__ppAnalyticsBridge;
+                  const onLanding = (b && typeof b.isLandingEntryPage === 'function') ? !!b.isLandingEntryPage() : false;
+                  if (onLanding) {
                     return '$escapedReferrer';
                   }
-                },
-                configurable: true
-              });
+                  const nr = nativeRefGetter ? (nativeRefGetter.call(this) || '') : '';
+                  const curHost = (window.location && window.location.hostname ? window.location.hostname : '').replace(/^www\./, '').toLowerCase();
+                  if (nr && curHost && nr.toLowerCase().indexOf(curHost) !== -1) {
+                    return nr;
+                  }
+                  return '$escapedReferrer';
+                } catch (e) {
+                  return '$escapedReferrer';
+                }
+              };
+              try {
+                Object.defineProperty(Document.prototype, 'referrer', {
+                  get: ppReferrerGetter,
+                  configurable: true
+                });
+              } catch (eProto) {}
+              try {
+                if (document && document.referrer !== '$escapedReferrer') {
+                  Object.defineProperty(document, 'referrer', {
+                    get: ppReferrerGetter,
+                    configurable: true
+                  });
+                }
+              } catch (eDoc) {}
             } catch (e) {}
             """.trimIndent()
         } else {

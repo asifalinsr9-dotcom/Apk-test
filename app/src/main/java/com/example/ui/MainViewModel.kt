@@ -110,6 +110,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setAutoUtmEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.saveAutoUtmEnabled(enabled)
+        }
+    }
+
     fun setCookiesEnabled(enabled: Boolean) {
         viewModelScope.launch {
             repository.saveCookiesEnabled(enabled)
@@ -401,6 +407,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 proxyPoolMode = mode,
                 allowDirectFallback = currentSettings.allowDirectFallback,
                 targetBounceRateTenths = currentSettings.targetBounceRateTenths,
+                autoUtmEnabled = currentSettings.autoUtmEnabled,
                 onSingleProxyUsed = { proxyId, exitIp ->
                     pendingLockedSingleIds.add(proxyId)
                     proxies.value.firstOrNull { it.id == proxyId }?.let { entity ->

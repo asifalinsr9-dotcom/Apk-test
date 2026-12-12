@@ -117,6 +117,7 @@ fun RunnerDashboardScreen(
     onProfileCountSelect: (Int) -> Unit,
     onDirectFallbackChange: (Boolean) -> Unit,
     onTargetBounceRateChange: (Int) -> Unit,
+    onAutoUtmChange: (Boolean) -> Unit,
     onCookiesToggle: (Boolean) -> Unit,
     onSaveCookies: (String) -> Unit,
     onToggleStartStop: () -> Unit,
@@ -602,6 +603,39 @@ fun RunnerDashboardScreen(
                                     modifier = Modifier.testTag("traffic_source_option_${source.name.lowercase()}")
                                 )
                             }
+                        }
+                    }
+
+                    if (settings.trafficSource != TrafficSource.DIRECT) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Auto UTM Tags (GA4 Realtime)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = if (settings.autoUtmEnabled) {
+                                        "Adds utm_source=${settings.trafficSource.utmSource}, utm_medium=${settings.trafficSource.utmMedium}, utm_campaign=${settings.trafficSource.utmCampaign} so Realtime won't show (not set)."
+                                    } else {
+                                        "Uses HTTP Referrer only (GA4 Realtime First user * may show (not set) until processed)."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Switch(
+                                checked = settings.autoUtmEnabled,
+                                onCheckedChange = onAutoUtmChange,
+                                enabled = !sessionState.isRunning,
+                                modifier = Modifier.testTag("auto_utm_switch")
+                            )
                         }
                     }
                 }

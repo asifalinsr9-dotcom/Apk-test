@@ -194,6 +194,7 @@ class BrowserSessionManager(
     private var activeProxyPoolMode: ProxyPoolMode = ProxyPoolMode.ROTATING
     private var activeAllowDirectFallback: Boolean = true
     private var activeTargetBounceRateTenths: Int = 200
+    private var activeAutoUtmEnabled: Boolean = true
     private val pacingLock = Any()
     private var plannedSessionsCount: Int = 0
     private var plannedBouncesCount: Int = 0
@@ -273,6 +274,7 @@ class BrowserSessionManager(
         proxyPoolMode: ProxyPoolMode = ProxyPoolMode.ROTATING,
         allowDirectFallback: Boolean = true,
         targetBounceRateTenths: Int = 200,
+        autoUtmEnabled: Boolean = true,
         onSingleProxyUsed: (proxyId: Long, exitIp: String?) -> Unit = { _, _ -> }
     ) {
         stopAutomation(clearProxyAsync = false)
@@ -285,6 +287,7 @@ class BrowserSessionManager(
         activeProxyPoolMode = proxyPoolMode
         activeAllowDirectFallback = allowDirectFallback
         activeTargetBounceRateTenths = targetBounceRateTenths.coerceIn(0, 400)
+        activeAutoUtmEnabled = autoUtmEnabled
         onSingleProxyUsedCallback = onSingleProxyUsed
         directSessionIp = null
 
@@ -628,7 +631,12 @@ class BrowserSessionManager(
             timezoneOffsetMinutes = resolvedOffset,
             countryCode = hintCc
         )
-        val chosenUrl = cleanedUrls.random()
+        val rawChosenUrl = cleanedUrls.random()
+        val chosenUrl = if (activeAutoUtmEnabled) {
+            trafficSource.appendUtmParamsIfMissing(rawChosenUrl)
+        } else {
+            rawChosenUrl
+        }
         val isBounceSession = synchronized(pacingLock) {
             val bounceDecision = decideIsBounceSession(
                 targetBounceRateTenths = activeTargetBounceRateTenths,
@@ -1156,15 +1164,6 @@ class BrowserSessionManager(
                 scrollLinkIntoViewAndAim(slotIdx, articleUrl, isMobile)
                 delay(Random.nextLong(650L, 1500L))
 
-                val webView = activeWebViews[slotIdx]
-                if (webView != null) {
-                    if (currentPageUrl.isNotBlank()) {
-                        webView.loadUrl(articleUrl, mapOf("Referer" to currentPageUrl))
-                    } else {
-                        webView.loadUrl(articleUrl)
-                    }
-                }
-                currentPageUrl = articleUrl
                 val articleWaitSec = Random.nextInt(8, 22)
                 updateProfileById(profileId) {
                     it.copy(
@@ -1175,6 +1174,16 @@ class BrowserSessionManager(
                         phaseRemainingSeconds = articleWaitSec
                     )
                 }
+
+                val webView = activeWebViews[slotIdx]
+                if (webView != null) {
+                    if (currentPageUrl.isNotBlank()) {
+                        webView.loadUrl(articleUrl, mapOf("Referer" to currentPageUrl))
+                    } else {
+                        webView.loadUrl(articleUrl)
+                    }
+                }
+                currentPageUrl = articleUrl
                 addLog("Browser #$slotIdx navigated to page #${hop + 1} (${articleWaitSec}s read)")
 
                 waitForInitialPageSettle(slotIdx, profileId, maxWaitMs = 5500L)
@@ -1966,6 +1975,12 @@ class BrowserSessionManager(
     ) {
         @JavascriptInterface
         fun shouldInterceptBeacons(): Boolean = routeBeaconsThroughClient
+
+        @JavascriptInterface
+        fun isLandingEntryPage(): Boolean {
+            val count = _sessionState.value.profiles.firstOrNull { it.id == profileId }?.pagesVisitedCount ?: 1
+            return count <= 1
+        }
 
         @JavascriptInterface
         fun loadProfileCookies(host: String?): String {

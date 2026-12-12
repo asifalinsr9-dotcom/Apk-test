@@ -27,7 +27,8 @@ data class RunnerSettings(
     val trafficSource: TrafficSource = TrafficSource.GOOGLE_SEARCH,
     val proxyPoolMode: ProxyPoolMode = ProxyPoolMode.ROTATING,
     val savedLicenseKey: String = "",
-    val targetBounceRateTenths: Int = 200
+    val targetBounceRateTenths: Int = 200,
+    val autoUtmEnabled: Boolean = true
 ) {
     val targetBouncePercent: Float
         get() = targetBounceRateTenths.coerceIn(0, 400) / 10f
@@ -50,6 +51,7 @@ class ProxyRepository(
         val PROXY_POOL_MODE = stringPreferencesKey("proxy_pool_mode")
         val SAVED_LICENSE_KEY = stringPreferencesKey("saved_license_key")
         val TARGET_BOUNCE_RATE_TENTHS = intPreferencesKey("target_bounce_rate_tenths")
+        val AUTO_UTM_ENABLED = booleanPreferencesKey("auto_utm_enabled")
     }
 
     val allProxies: Flow<List<ProxyEntity>> = proxyDao.observeAllProxies()
@@ -77,7 +79,8 @@ class ProxyRepository(
                 trafficSource = savedSource,
                 proxyPoolMode = savedPoolMode,
                 savedLicenseKey = prefs[Keys.SAVED_LICENSE_KEY] ?: "",
-                targetBounceRateTenths = (prefs[Keys.TARGET_BOUNCE_RATE_TENTHS] ?: 200).coerceIn(0, 400)
+                targetBounceRateTenths = (prefs[Keys.TARGET_BOUNCE_RATE_TENTHS] ?: 200).coerceIn(0, 400),
+                autoUtmEnabled = prefs[Keys.AUTO_UTM_ENABLED] ?: true
             )
         }
 
@@ -180,6 +183,12 @@ class ProxyRepository(
     suspend fun saveTargetBounceRateTenths(tenths: Int) {
         context.dataStore.edit { prefs ->
             prefs[Keys.TARGET_BOUNCE_RATE_TENTHS] = tenths.coerceIn(0, 400)
+        }
+    }
+
+    suspend fun saveAutoUtmEnabled(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.AUTO_UTM_ENABLED] = enabled
         }
     }
 }

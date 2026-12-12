@@ -271,15 +271,32 @@ object CookieParser {
 enum class TrafficSource(
     val label: String,
     val referrerUrl: String?,
-    val analyticsChannel: String
+    val analyticsChannel: String,
+    val utmSource: String?,
+    val utmMedium: String?,
+    val utmCampaign: String?
 ) {
-    GOOGLE_SEARCH("Google Search", "https://www.google.com/", "google / organic"),
-    BING_SEARCH("Bing Search", "https://www.bing.com/", "bing / organic"),
-    FACEBOOK("Facebook", "https://l.facebook.com/", "facebook / social"),
-    PINTEREST("Pinterest", "https://www.pinterest.com/", "pinterest / social"),
-    TWITTER("Twitter", "https://t.co/", "twitter / social"),
-    DIRECT("Direct (None)", null, "direct / none")
-}
+    GOOGLE_SEARCH("Google Search", "https://www.google.com/", "google / organic", "google", "organic", "organic_search"),
+    BING_SEARCH("Bing Search", "https://www.bing.com/", "bing / organic", "bing", "organic", "bing_search"),
+    FACEBOOK("Facebook", "https://l.facebook.com/", "facebook / social", "facebook", "social", "social_feed"),
+    PINTEREST("Pinterest", "https://www.pinterest.com/", "pinterest / social", "pinterest", "social", "pin_discovery"),
+    TWITTER("Twitter", "https://t.co/", "twitter / social", "twitter", "social", "social_share"),
+    DIRECT("Direct (None)", null, "direct / none", null, null, null);
 
+    fun appendUtmParamsIfMissing(rawUrl: String): String {
+        val src = utmSource ?: return rawUrl
+        val med = utmMedium ?: return rawUrl
+        val camp = utmCampaign ?: return rawUrl
+        if (rawUrl.isBlank()) return rawUrl
+
+        val hashIdx = rawUrl.indexOf('#')
+        val base = if (hashIdx >= 0) rawUrl.substring(0, hashIdx) else rawUrl
+        val fragment = if (hashIdx >= 0) rawUrl.substring(hashIdx) else ""
+        if (base.contains("utm_source=", ignoreCase = true)) return rawUrl
+
+        val sep = if (base.contains('?')) "&" else "?"
+        return "${base}${sep}utm_source=${src}&utm_medium=${med}&utm_campaign=${camp}${fragment}"
+    }
+}
 
 

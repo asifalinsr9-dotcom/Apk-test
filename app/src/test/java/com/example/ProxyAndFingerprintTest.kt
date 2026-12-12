@@ -539,4 +539,33 @@ class ProxyAndFingerprintTest {
         val js = fp.buildInjectionScript(isolateStorage = true)
         assertTrue(js.contains("__ppFlushEngagementUnload"))
     }
+
+    @Test
+    fun trafficSource_autoUtmAndLandingReferrerProtection_preventNotSet() {
+        val g = com.example.data.TrafficSource.GOOGLE_SEARCH
+        assertEquals(
+            "https://example.com/post?utm_source=google&utm_medium=organic&utm_campaign=organic_search",
+            g.appendUtmParamsIfMissing("https://example.com/post")
+        )
+        assertEquals(
+            "https://example.com/post?id=5&utm_source=google&utm_medium=organic&utm_campaign=organic_search#top",
+            g.appendUtmParamsIfMissing("https://example.com/post?id=5#top")
+        )
+        assertEquals(
+            "https://example.com/post?utm_source=custom",
+            g.appendUtmParamsIfMissing("https://example.com/post?utm_source=custom")
+        )
+        assertEquals(
+            "https://example.com/post",
+            com.example.data.TrafficSource.DIRECT.appendUtmParamsIfMissing("https://example.com/post")
+        )
+
+        val fp = FingerprintGenerator.generate(cycleNumber = 1, profileIndex = 1)
+        val js = fp.buildInjectionScript(
+            isolateStorage = true,
+            trafficReferrer = g.referrerUrl
+        )
+        assertTrue(js.contains("isLandingEntryPage"))
+        assertTrue(js.contains("ppReferrerGetter"))
+    }
 }
