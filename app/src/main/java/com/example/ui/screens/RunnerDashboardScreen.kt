@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.automirrored.rounded.TrendingUp
 import androidx.compose.material.icons.rounded.Stop
@@ -103,6 +104,7 @@ import com.example.ui.theme.VioletNode
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -117,6 +119,7 @@ fun RunnerDashboardScreen(
     onProfileCountSelect: (Int) -> Unit,
     onDirectFallbackChange: (Boolean) -> Unit,
     onTargetBounceRateChange: (Int) -> Unit,
+    onAvgSessionDurationChange: (Int) -> Unit,
     onAutoUtmChange: (Boolean) -> Unit,
     onCookiesToggle: (Boolean) -> Unit,
     onSaveCookies: (String) -> Unit,
@@ -899,6 +902,123 @@ fun RunnerDashboardScreen(
                                 )
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // Average Session Duration (1 - 10 min) Card
+        item {
+            val activeMinutes = settings.avgSessionDurationMinutes.coerceIn(1, 10)
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Schedule,
+                                contentDescription = "Average session duration",
+                                tint = ElectricCyan,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Average Session Duration",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        StatusPill(
+                            label = "$activeMinutes min avg",
+                            color = ElectricCyan,
+                            containerColor = ElectricCyanContainer,
+                            dot = false
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Set target average session duration between 1 min and 10 min; engaged reading & scroll pacing scales automatically.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(1, 3, 5, 8, 10).forEach { presetMin ->
+                            val isSelected = activeMinutes == presetMin
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable(enabled = !sessionState.isRunning) {
+                                        onAvgSessionDurationChange(presetMin)
+                                    }
+                                    .testTag("avg_duration_preset_$presetMin"),
+                                color = if (isSelected) ElectricCyanContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) ElectricCyan else MaterialTheme.colorScheme.outline
+                                )
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 9.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        text = "${presetMin}m",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isSelected) ElectricCyan else MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Slider(
+                        value = activeMinutes.toFloat(),
+                        onValueChange = { onAvgSessionDurationChange(it.roundToInt().coerceIn(1, 10)) },
+                        valueRange = 1f..10f,
+                        steps = 8,
+                        enabled = !sessionState.isRunning,
+                        colors = SliderDefaults.colors(
+                            thumbColor = ElectricCyan,
+                            activeTrackColor = ElectricCyan,
+                            inactiveTrackColor = MaterialTheme.colorScheme.surfaceVariant
+                        ),
+                        modifier = Modifier.testTag("avg_duration_slider")
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "1 min",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "10 min",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }

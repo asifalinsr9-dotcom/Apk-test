@@ -572,4 +572,28 @@ class ProxyAndFingerprintTest {
         assertTrue(js.contains("isLandingEntryPage"))
         assertTrue(js.contains("ppReferrerGetter"))
     }
+
+    @Test
+    fun avgSessionDuration_defaultsToThreeMinutesAndScalesBetweenOneAndTenMinutes() {
+        val defaultSettings = com.example.data.RunnerSettings()
+        assertEquals(3, defaultSettings.avgSessionDurationMinutes)
+
+        val std = com.example.browser.SessionArchetype.STANDARD_READ
+        assertEquals(std.durationRange, com.example.browser.BrowserSessionManager.scaledDurationRange(std, 3))
+
+        val oneMin = com.example.browser.BrowserSessionManager.scaledDurationRange(std, 1)
+        val tenMin = com.example.browser.BrowserSessionManager.scaledDurationRange(std, 10)
+        assertTrue(oneMin.first >= 18)
+        assertTrue(oneMin.last < std.durationRange.first)
+        assertTrue(tenMin.first > std.durationRange.last)
+
+        val clampedLow = com.example.browser.BrowserSessionManager.scaledDurationRange(std, 0)
+        val clampedHigh = com.example.browser.BrowserSessionManager.scaledDurationRange(std, 25)
+        assertEquals(oneMin, clampedLow)
+        assertEquals(tenMin, clampedHigh)
+
+        val bounce = com.example.browser.SessionArchetype.QUICK_BOUNCE
+        assertEquals(bounce.durationRange, com.example.browser.BrowserSessionManager.scaledDurationRange(bounce, 1))
+        assertEquals(bounce.durationRange, com.example.browser.BrowserSessionManager.scaledDurationRange(bounce, 10))
+    }
 }

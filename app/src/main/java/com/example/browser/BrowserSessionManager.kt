@@ -91,10 +91,10 @@ enum class SessionArchetype(
     val isBounce: Boolean = false
 ) {
     QUICK_BOUNCE("Quick Bounce", 3..6, 10, 0, isBounce = true),
-    BRIEF_READ("Brief Read", 20..46, 18, 1),
-    STANDARD_READ("Standard Read", 55..125, 25, 2),
-    SKIM_HOPPER("Multi-Page Skim", 42..85, 20, 3),
-    DEEP_EXPLORER("Deep Read", 135..225, 32, 3)
+    BRIEF_READ("Brief Read", 75..125, 18, 1),
+    STANDARD_READ("Standard Read", 175..245, 25, 2),
+    SKIM_HOPPER("Multi-Page Skim", 125..185, 20, 3),
+    DEEP_EXPLORER("Deep Read", 230..310, 32, 3)
 }
 
 data class BrowserProfileState(
@@ -141,6 +141,7 @@ data class RunnerSessionState(
     val usingProxyTunnel: Boolean = false,
     val localTunnelPort: Int? = null,
     val targetBounceRateTenths: Int = 200,
+    val avgSessionDurationMinutes: Int = 3,
     val engagedSessionsCount: Int = 0,
     val bouncedSessionsCount: Int = 0,
     val profiles: List<BrowserProfileState> = emptyList(),
@@ -194,6 +195,7 @@ class BrowserSessionManager(
     private var activeProxyPoolMode: ProxyPoolMode = ProxyPoolMode.ROTATING
     private var activeAllowDirectFallback: Boolean = true
     private var activeTargetBounceRateTenths: Int = 200
+    private var activeAvgSessionDurationMinutes: Int = 3
     private var activeAutoUtmEnabled: Boolean = true
     private val pacingLock = Any()
     private var plannedSessionsCount: Int = 0
@@ -274,6 +276,7 @@ class BrowserSessionManager(
         proxyPoolMode: ProxyPoolMode = ProxyPoolMode.ROTATING,
         allowDirectFallback: Boolean = true,
         targetBounceRateTenths: Int = 200,
+        avgSessionDurationMinutes: Int = 3,
         autoUtmEnabled: Boolean = true,
         onSingleProxyUsed: (proxyId: Long, exitIp: String?) -> Unit = { _, _ -> }
     ) {
@@ -287,6 +290,7 @@ class BrowserSessionManager(
         activeProxyPoolMode = proxyPoolMode
         activeAllowDirectFallback = allowDirectFallback
         activeTargetBounceRateTenths = targetBounceRateTenths.coerceIn(0, 400)
+        activeAvgSessionDurationMinutes = avgSessionDurationMinutes.coerceIn(1, 10)
         activeAutoUtmEnabled = autoUtmEnabled
         onSingleProxyUsedCallback = onSingleProxyUsed
         directSessionIp = null
@@ -440,6 +444,7 @@ class BrowserSessionManager(
                     usingProxyTunnel = usingTunnel,
                     localTunnelPort = tunnelPort,
                     targetBounceRateTenths = activeTargetBounceRateTenths,
+                    avgSessionDurationMinutes = activeAvgSessionDurationMinutes,
                     engagedSessionsCount = 0,
                     bouncedSessionsCount = 0,
                     profiles = initialProfiles
@@ -662,7 +667,8 @@ class BrowserSessionManager(
         } else {
             Random.nextInt(3, 9)
         }
-        val scrollTotal = Random.nextInt(archetype.durationRange.first, archetype.durationRange.last + 1)
+        val scaledRange = scaledDurationRange(archetype, activeAvgSessionDurationMinutes)
+        val scrollTotal = Random.nextInt(scaledRange.first, scaledRange.last + 1)
         return BrowserProfileState(
             id = fp.profileId,
             index = slotIdx,
@@ -2277,6 +2283,17 @@ class BrowserSessionManager(
                     else -> SessionArchetype.DEEP_EXPLORER
                 }
             }
+        }
+
+        internal fun scaledDurationRange(
+            archetype: SessionArchetype,
+            avgSessionMinutes: Int
+        ): IntRange {
+            if (archetype.isBounce) return archetype.durationRange
+            val scale = avgSessionMinutes.coerceIn(1, 10) / 3.0
+            val minSec = (archetype.durationRange.first * scale).toInt().coerceAtLeast(18)
+            val maxSec = (archetype.durationRange.last * scale).toInt().coerceAtLeast(minSec + 5)
+            return minSec..maxSec
         }
 
         internal fun selectNextUnusedSingleProxyCandidate(

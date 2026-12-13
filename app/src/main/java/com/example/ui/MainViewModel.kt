@@ -116,6 +116,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun selectAvgSessionDurationMinutes(minutes: Int) {
+        viewModelScope.launch {
+            repository.saveAvgSessionDurationMinutes(minutes.coerceIn(1, 10))
+        }
+    }
+
     fun setCookiesEnabled(enabled: Boolean) {
         viewModelScope.launch {
             repository.saveCookiesEnabled(enabled)
@@ -408,6 +414,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 allowDirectFallback = currentSettings.allowDirectFallback,
                 targetBounceRateTenths = currentSettings.targetBounceRateTenths,
                 autoUtmEnabled = currentSettings.autoUtmEnabled,
+                avgSessionDurationMinutes = currentSettings.avgSessionDurationMinutes,
                 onSingleProxyUsed = { proxyId, exitIp ->
                     pendingLockedSingleIds.add(proxyId)
                     proxies.value.firstOrNull { it.id == proxyId }?.let { entity ->

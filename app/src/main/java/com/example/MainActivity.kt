@@ -244,6 +244,7 @@ fun ProxyPulseApp(
                         onProfileCountSelect = viewModel::selectProfileCount,
                         onDirectFallbackChange = viewModel::setAllowDirectFallback,
                         onTargetBounceRateChange = viewModel::selectTargetBounceRateTenths,
+                        onAvgSessionDurationChange = viewModel::selectAvgSessionDurationMinutes,
                         onAutoUtmChange = viewModel::setAutoUtmEnabled,
                         onCookiesToggle = viewModel::setCookiesEnabled,
                         onSaveCookies = { raw -> viewModel.saveAndApplyCookies(raw, enableImmediately = true) },
