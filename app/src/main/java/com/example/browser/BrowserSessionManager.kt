@@ -1069,6 +1069,12 @@ class BrowserSessionManager(
         runCatching { webView.evaluateJavascript(js, null) }
     }
 
+    private fun setPageEngagementActive(slotIdx: Int, active: Boolean) {
+        val webView = activeWebViews[slotIdx] ?: return
+        val js = "try{if(typeof window.__ppSetEngagementActive==='function'){window.__ppSetEngagementActive($active);}}catch(e){}"
+        runCatching { webView.evaluateJavascript(js, null) }
+    }
+
     private suspend fun runSingleProfileLifecycle(profile: BrowserProfileState) {
         val slotIdx = profile.index
         val profileId = profile.id
@@ -1132,6 +1138,7 @@ class BrowserSessionManager(
 
         var elapsedMs = 0L
         val targetMs = (profile.totalScrollSeconds.coerceAtLeast(18)) * 1000L
+        val idleWindows = planEngagementIdleWindows(targetMs)
         val scrollUpChance = profile.sessionArchetype.scrollUpChance
         val isMobile = profile.fingerprint.isMobile
 
@@ -1159,7 +1166,8 @@ class BrowserSessionManager(
                 startElapsedMs = elapsedMs,
                 endElapsedMs = elapsedMs + preClickMs,
                 scrollUpChance = scrollUpChance,
-                isMobile = isMobile
+                isMobile = isMobile,
+                idleWindows = idleWindows
             )
 
             if (!scope.isActive || masterJob?.isActive != true || elapsedMs >= targetMs - 10_000L) break
@@ -1210,7 +1218,8 @@ class BrowserSessionManager(
                     startElapsedMs = elapsedMs,
                     endElapsedMs = (elapsedMs + hopScrollMs).coerceAtMost(targetMs),
                     scrollUpChance = scrollUpChance,
-                    isMobile = isMobile
+                    isMobile = isMobile,
+                    idleWindows = idleWindows
                 )
             }
         }
@@ -1223,7 +1232,8 @@ class BrowserSessionManager(
                 startElapsedMs = elapsedMs,
                 endElapsedMs = targetMs,
                 scrollUpChance = scrollUpChance,
-                isMobile = isMobile
+                isMobile = isMobile,
+                idleWindows = idleWindows
             )
         }
 
@@ -1243,13 +1253,46 @@ class BrowserSessionManager(
         startElapsedMs: Long,
         endElapsedMs: Long,
         scrollUpChance: Int = 24,
-        isMobile: Boolean = true
+        isMobile: Boolean = true,
+        idleWindows: List<EngagementIdleWindow> = emptyList()
     ): Long {
         var elapsedMs = startElapsedMs
+        var pageActive = true
         while (elapsedMs < endElapsedMs && scope.isActive && masterJob?.isActive == true) {
+            val activeIdle = idleWindows.firstOrNull { elapsedMs in it.startOffsetMs until it.endOffsetMs }
+            if (activeIdle != null) {
+                if (pageActive) {
+                    pageActive = false
+                    setPageEngagementActive(slotIdx, false)
+                }
+                val idleUntil = activeIdle.endOffsetMs.coerceAtMost(endElapsedMs)
+                while (elapsedMs < idleUntil && scope.isActive && masterJob?.isActive == true) {
+                    val tick = (idleUntil - elapsedMs).coerceAtMost(500L)
+                    val elapsedSec = (elapsedMs / 1000L).toInt()
+                    updateProfileById(profileId) {
+                        it.copy(
+                            phase = BrowserPhase.PAUSED,
+                            scrollElapsedSeconds = elapsedSec,
+                            phaseRemainingSeconds = (totalScrollSeconds - elapsedSec).coerceAtLeast(0)
+                        )
+                    }
+                    delay(tick)
+                    elapsedMs += tick
+                }
+                continue
+            } else if (!pageActive) {
+                pageActive = true
+                setPageEngagementActive(slotIdx, true)
+            }
+
+            val nextIdleStart = idleWindows
+                .firstOrNull { it.startOffsetMs > elapsedMs && it.startOffsetMs < endElapsedMs }
+                ?.startOffsetMs ?: endElapsedMs
+            val windowLimit = nextIdleStart.coerceAtMost(endElapsedMs)
+
             val stepsInBurst = Random.nextInt(1, 6)
             for (step in 0 until stepsInBurst) {
-                if (elapsedMs >= endElapsedMs || masterJob?.isActive != true) break
+                if (elapsedMs >= windowLimit || masterJob?.isActive != true) break
 
                 val roll = Random.nextInt(100)
                 val isScrollUp = roll < scrollUpChance
@@ -1281,12 +1324,12 @@ class BrowserSessionManager(
                     speedProfile < 25 -> Random.nextLong(950L, 2100L)
                     speedProfile < 80 -> Random.nextLong(550L, 1450L)
                     else -> Random.nextLong(380L, 880L)
-                }
+                }.coerceAtMost((windowLimit - elapsedMs).coerceAtLeast(100L))
                 delay(stepDelay)
                 elapsedMs += stepDelay
             }
 
-            if (elapsedMs >= endElapsedMs || masterJob?.isActive != true) break
+            if (elapsedMs >= windowLimit || masterJob?.isActive != true) continue
 
             // Varied reading pause: brief glance (1.1-2.8s), normal paragraph (3-7s), occasional deep read (8-13s)
             val pauseRoll = Random.nextInt(100)
@@ -1295,7 +1338,7 @@ class BrowserSessionManager(
                 pauseRoll < 82 -> Random.nextLong(3000L, 7200L)
                 else -> Random.nextLong(7800L, 13200L)
             }
-            val pauseMs = rawPauseMs.coerceAtMost(endElapsedMs - elapsedMs)
+            val pauseMs = rawPauseMs.coerceAtMost(windowLimit - elapsedMs)
             val pauseStart = elapsedMs
             while (elapsedMs - pauseStart < pauseMs && masterJob?.isActive == true) {
                 val tick = (pauseMs - (elapsedMs - pauseStart)).coerceAtMost(500L)
@@ -1310,6 +1353,9 @@ class BrowserSessionManager(
                 delay(tick)
                 elapsedMs += tick
             }
+        }
+        if (!pageActive) {
+            setPageEngagementActive(slotIdx, true)
         }
         return elapsedMs
     }
@@ -2294,6 +2340,87 @@ class BrowserSessionManager(
             val minSec = (archetype.durationRange.first * scale).toInt().coerceAtLeast(18)
             val maxSec = (archetype.durationRange.last * scale).toInt().coerceAtLeast(minSec + 5)
             return minSec..maxSec
+        }
+
+        internal data class EngagementIdleWindow(
+            val startOffsetMs: Long,
+            val endOffsetMs: Long
+        )
+
+        /**
+         * Plans natural tab-background / idle windows inside an engaged session so GA4
+         * Average engagement time per active user stays realistic (~55%-68% of session duration)
+         * while preserving total session duration and keeping the first >=14s active for engagement.
+         */
+        internal fun planEngagementIdleWindows(
+            totalSessionMs: Long,
+            random: Random = Random.Default
+        ): List<EngagementIdleWindow> {
+            if (totalSessionMs < 32_000L) return emptyList()
+
+            val openActiveBufferMs = maxOf(14_000L, (totalSessionMs * 0.17).toLong())
+            val closeActiveBufferMs = maxOf(8_000L, (totalSessionMs * 0.10).toLong())
+            val usableSpanMs = totalSessionMs - openActiveBufferMs - closeActiveBufferMs
+            if (usableSpanMs < 10_000L) return emptyList()
+
+            val targetIdleRatio = 0.32 + random.nextDouble() * 0.13 // 32%..45% idle -> 55%..68% active engagement
+            val maxIdleBudgetMs = (usableSpanMs * 0.85).toLong()
+            val desiredIdleMs = (totalSessionMs * targetIdleRatio).toLong().coerceIn(4_000L, maxIdleBudgetMs)
+
+            val windowCount = when {
+                totalSessionMs < 70_000L -> 1
+                totalSessionMs < 200_000L -> 2
+                else -> 2 + random.nextInt(2) // 2 or 3 natural pauses/tab switches
+            }
+
+            val minActiveGapMs = maxOf(6_000L, (usableSpanMs * 0.08).toLong())
+            val effectiveCount = windowCount.coerceAtMost(
+                (((usableSpanMs - desiredIdleMs) / minActiveGapMs).toInt() + 1).coerceAtLeast(1)
+            )
+            if (effectiveCount == 1) {
+                val maxStart = openActiveBufferMs + (usableSpanMs - desiredIdleMs).coerceAtLeast(0L)
+                val start = if (maxStart > openActiveBufferMs) {
+                    random.nextLong(openActiveBufferMs, maxStart + 1)
+                } else {
+                    openActiveBufferMs
+                }
+                return listOf(EngagementIdleWindow(start, start + desiredIdleMs))
+            }
+
+            val rawWeights = List(effectiveCount) { 0.75 + random.nextDouble() * 0.5 }
+            val weightSum = rawWeights.sum()
+            val durations = rawWeights.mapIndexed { idx, w ->
+                if (idx == effectiveCount - 1) {
+                    0L
+                } else {
+                    ((desiredIdleMs * (w / weightSum)).toLong()).coerceAtLeast(2_000L)
+                }
+            }.toMutableList()
+            val usedExceptLast = durations.take(effectiveCount - 1).sum()
+            durations[effectiveCount - 1] = (desiredIdleMs - usedExceptLast).coerceAtLeast(2_000L)
+
+            val totalAllocatedIdle = durations.sum()
+            val remainingActiveSpace = (usableSpanMs - totalAllocatedIdle).coerceAtLeast(0L)
+            val gapCount = effectiveCount - 1
+            val gapBase = (remainingActiveSpace / (gapCount + 2)).coerceAtLeast(0L)
+
+            val result = mutableListOf<EngagementIdleWindow>()
+            var cursor = openActiveBufferMs + (gapBase / 2)
+            for (i in 0 until effectiveCount) {
+                val dur = durations[i]
+                val maxAllowedEnd = totalSessionMs - closeActiveBufferMs
+                val start = cursor.coerceAtMost((maxAllowedEnd - dur).coerceAtLeast(openActiveBufferMs))
+                val end = (start + dur).coerceAtMost(maxAllowedEnd)
+                if (end > start) {
+                    result.add(EngagementIdleWindow(start, end))
+                }
+                cursor = end + gapBase + if (i < gapCount && gapBase > 4_000L) {
+                    random.nextLong(-gapBase / 4, gapBase / 4 + 1)
+                } else {
+                    0L
+                }
+            }
+            return result
         }
 
         internal fun selectNextUnusedSingleProxyCandidate(

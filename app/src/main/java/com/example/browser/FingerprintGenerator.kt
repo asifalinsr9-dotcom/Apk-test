@@ -348,6 +348,7 @@ data class BrowserFingerprint(
               // Ensure analytics trackers treat every active in-app browser as foreground & visible,
               // then allow clean hidden/pagehide transition when an engaged session finishes so GA4 flushes user_engagement.
               let __ppAllowHidden = false;
+              let __ppFlushedUnload = false;
               def(Document.prototype, 'hidden', () => __ppAllowHidden);
               def(Document.prototype, 'visibilityState', () => (__ppAllowHidden ? 'hidden' : 'visible'));
               def(Document.prototype, 'webkitHidden', () => __ppAllowHidden);
@@ -356,9 +357,31 @@ data class BrowserFingerprint(
                 Document.prototype.hasFocus = function() { return !__ppAllowHidden; };
               } catch (e) {}
               try {
+                Object.defineProperty(window, '__ppSetEngagementActive', {
+                  value: function(isActive) {
+                    try {
+                      if (__ppFlushedUnload) return;
+                      const nextHidden = !isActive;
+                      if (__ppAllowHidden === nextHidden) return;
+                      __ppAllowHidden = nextHidden;
+                      if (nextHidden) {
+                        window.dispatchEvent(new Event('blur'));
+                        document.dispatchEvent(new Event('visibilitychange'));
+                      } else {
+                        document.dispatchEvent(new Event('visibilitychange'));
+                        window.dispatchEvent(new Event('focus'));
+                      }
+                    } catch (e) {}
+                  },
+                  enumerable: false,
+                  configurable: true
+                });
+              } catch (e) {}
+              try {
                 Object.defineProperty(window, '__ppFlushEngagementUnload', {
                   value: function() {
                     try {
+                      __ppFlushedUnload = true;
                       __ppAllowHidden = true;
                       document.dispatchEvent(new Event('visibilitychange'));
                       window.dispatchEvent(new Event('pagehide'));

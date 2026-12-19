@@ -596,4 +596,46 @@ class ProxyAndFingerprintTest {
         assertEquals(bounce.durationRange, com.example.browser.BrowserSessionManager.scaledDurationRange(bounce, 1))
         assertEquals(bounce.durationRange, com.example.browser.BrowserSessionManager.scaledDurationRange(bounce, 10))
     }
+
+    @Test
+    fun engagementIdleWindows_maintainsRealisticActiveEngagementRatio() {
+        val fp = FingerprintGenerator.generate(cycleNumber = 1, profileIndex = 1)
+        val js = fp.buildInjectionScript(isolateStorage = true)
+        assertTrue(js.contains("__ppSetEngagementActive"))
+        assertTrue(js.contains("__ppFlushedUnload"))
+
+        // Short bounce/under-32s sessions keep zero idle windows
+        assertTrue(com.example.browser.BrowserSessionManager.planEngagementIdleWindows(10_000L).isEmpty())
+        assertTrue(com.example.browser.BrowserSessionManager.planEngagementIdleWindows(28_000L).isEmpty())
+
+        val rng = kotlin.random.Random(20261218)
+        listOf(180_000L, 315_000L, 600_000L).forEach { sessionMs ->
+            var activeRatioSum = 0.0
+            val runs = 40
+            repeat(runs) {
+                val windows = com.example.browser.BrowserSessionManager.planEngagementIdleWindows(sessionMs, rng)
+                assertTrue("Expected at least 1 idle window for ${sessionMs}ms", windows.isNotEmpty())
+                // Opening active buffer must stay >= 14s so GA4 always counts engaged session
+                assertTrue(windows.first().startOffsetMs >= 14_000L)
+                // Closing active buffer must stay visible for final scroll + user_engagement flush
+                assertTrue(windows.last().endOffsetMs <= sessionMs - 8_000L)
+                // Windows must be strictly ordered and non-overlapping
+                for (i in 0 until windows.size - 1) {
+                    assertTrue(windows[i].endOffsetMs <= windows[i + 1].startOffsetMs)
+                }
+                val idleMs = windows.sumOf { it.endOffsetMs - it.startOffsetMs }
+                val activeRatio = (sessionMs - idleMs).toDouble() / sessionMs
+                assertTrue(
+                    "Expected realistic active ratio in 0.50..0.72 for ${sessionMs}ms, got $activeRatio",
+                    activeRatio in 0.50..0.72
+                )
+                activeRatioSum += activeRatio
+            }
+            val avgActiveRatio = activeRatioSum / runs
+            assertTrue(
+                "Expected avg active ratio in 0.54..0.69 for ${sessionMs}ms, got $avgActiveRatio",
+                avgActiveRatio in 0.54..0.69
+            )
+        }
+    }
 }
