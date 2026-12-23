@@ -1,5 +1,7 @@
 package com.example
 
+import android.content.Context
+import android.os.Build
 import android.os.Bundle
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
@@ -7,10 +9,15 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.PlayCircle
@@ -18,6 +25,7 @@ import androidx.compose.material.icons.outlined.Tab
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Tab
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
@@ -29,6 +37,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -38,9 +47,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -64,11 +77,63 @@ private enum class AppTab {
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        installCrashRecorder(applicationContext)
         super.onCreate(savedInstanceState)
         runCatching { enableEdgeToEdge() }
         setContent {
             ProxyPulseTheme {
                 ProxyPulseApp()
+            }
+        }
+    }
+
+    companion object {
+        private const val CRASH_PREFS = "pp_crash_diag"
+        private const val KEY_LAST_CRASH = "last_crash_trace"
+
+        @Volatile
+        private var crashRecorderInstalled = false
+
+        private fun installCrashRecorder(appContext: Context) {
+            if (crashRecorderInstalled) return
+            synchronized(this) {
+                if (crashRecorderInstalled) return
+                crashRecorderInstalled = true
+                val previous = Thread.getDefaultUncaughtExceptionHandler()
+                Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+                    try {
+                        val trace = buildString {
+                            append("Device: ").append(Build.MANUFACTURER).append(" ")
+                                .append(Build.MODEL).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n")
+                            append("Thread: ").append(thread.name).append("\n\n")
+                            append(android.util.Log.getStackTraceString(throwable))
+                        }.take(3500)
+                        appContext.getSharedPreferences(CRASH_PREFS, Context.MODE_PRIVATE)
+                            .edit()
+                            .putString(KEY_LAST_CRASH, trace)
+                            .commit()
+                    } catch (_: Throwable) {
+                    } finally {
+                        previous?.uncaughtException(thread, throwable)
+                    }
+                }
+            }
+        }
+
+        internal fun readLastCrash(context: Context): String? {
+            return runCatching {
+                context.getSharedPreferences(CRASH_PREFS, Context.MODE_PRIVATE)
+                    .getString(KEY_LAST_CRASH, null)
+                    ?.takeIf { it.isNotBlank() }
+            }.getOrNull()
+        }
+
+        internal fun clearLastCrash(context: Context) {
+            runCatching {
+                context.getSharedPreferences(CRASH_PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .remove(KEY_LAST_CRASH)
+                    .apply()
             }
         }
     }
@@ -87,7 +152,10 @@ fun ProxyPulseApp(
     val inspectedSlotIndex by viewModel.inspectedSlotIndex.collectAsStateWithLifecycle()
     val uiMessage by viewModel.uiMessage.collectAsStateWithLifecycle()
 
+    val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
     var currentTab by rememberSaveable { mutableStateOf(AppTab.RUNNER) }
+    var lastCrashTrace by remember { mutableStateOf(MainActivity.readLastCrash(context)) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     DisposableEffect(Unit) {
@@ -294,6 +362,58 @@ fun ProxyPulseApp(
                 onInjectSlotCookies = viewModel::injectCookiesToSlot,
                 onReadSlotCookies = viewModel::readSlotCookies,
                 onClose = viewModel::closeInspector
+            )
+        }
+        if (lastCrashTrace != null) {
+            AlertDialog(
+                onDismissRequest = {
+                    MainActivity.clearLastCrash(context)
+                    lastCrashTrace = null
+                },
+                containerColor = MaterialTheme.colorScheme.surface,
+                title = {
+                    Text(
+                        text = "Last Crash Log",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                },
+                text = {
+                    Column(
+                        modifier = Modifier
+                            .heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        SelectionContainer {
+                            Text(
+                                text = lastCrashTrace.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            clipboardManager.setText(AnnotatedString(lastCrashTrace.orEmpty()))
+                        },
+                        modifier = Modifier.testTag("copy_crash_log_button")
+                    ) {
+                        Text("Copy Error")
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            MainActivity.clearLastCrash(context)
+                            lastCrashTrace = null
+                        },
+                        modifier = Modifier.testTag("dismiss_crash_log_button")
+                    ) {
+                        Text("Close")
+                    }
+                }
             )
         }
     }
