@@ -818,4 +818,19 @@ class ProxyAndFingerprintTest {
         assertTrue(!com.example.browser.BrowserSessionManager.shouldFinishVideoTimer(29 * 60_000L, 60))
         assertTrue(com.example.browser.BrowserSessionManager.shouldFinishVideoTimer(30 * 60_000L, 60))
     }
+
+    @Test
+    fun directVideoPlayer_detectsStreamUrlsAndBuildsAutoplayHtml() {
+        assertTrue(com.example.browser.BrowserSessionManager.isDirectVideoFileUrl("https://cdn.example.com/clip.mp4"))
+        assertTrue(com.example.browser.BrowserSessionManager.isDirectVideoFileUrl("https://cdn.example.com/live/stream.m3u8?token=abc"))
+        assertTrue(com.example.browser.BrowserSessionManager.isDirectVideoFileUrl("https://cdn.example.com/video.WEBM#t=10"))
+        assertTrue(!com.example.browser.BrowserSessionManager.isDirectVideoFileUrl("https://rumble.com/v1abcde-sample-video.html"))
+        assertTrue(!com.example.browser.BrowserSessionManager.isDirectVideoFileUrl("https://example.com/article"))
+
+        val html = com.example.browser.BrowserSessionManager.buildDirectVideoPlayerHtml("https://cdn.example.com/clip.mp4?a=1&b=2")
+        assertTrue(html.contains("autoplay"))
+        assertTrue(html.contains("muted"))
+        assertTrue(html.contains("playsinline"))
+        assertTrue(html.contains("a=1&amp;b=2"))
+    }
 }

@@ -5,6 +5,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Build
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -1107,15 +1109,45 @@ class BrowserSessionManager(
         val playing: Boolean = false,
         val ended: Boolean = false,
         val playButtonVisible: Boolean = false,
+        val playerFrameVisible: Boolean = false,
+        val tapXNorm: Double = -1.0,
+        val tapYNorm: Double = -1.0,
         val clickedPlay: Boolean = false,
         val currentTimeSec: Double = 0.0,
         val durationSec: Double = 0.0
     )
 
+    private suspend fun dispatchTrustedTapOnWebView(
+        slotIdx: Int,
+        xNorm: Double,
+        yNorm: Double
+    ): Boolean {
+        if (xNorm !in 0.02..0.98 || yNorm !in 0.02..0.98) return false
+        val webView = activeWebViews[slotIdx] ?: return false
+        val w = webView.width
+        val h = webView.height
+        if (w <= 40 || h <= 40) return false
+        val px = (xNorm * w).toFloat().coerceIn(8f, (w - 8).toFloat())
+        val py = (yNorm * h).toFloat().coerceIn(8f, (h - 8).toFloat())
+        return runCatching {
+            val downTime = SystemClock.uptimeMillis()
+            val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, px, py, 0)
+            webView.dispatchTouchEvent(down)
+            down.recycle()
+            delay(75L)
+            val upTime = SystemClock.uptimeMillis()
+            val up = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, px, py, 0)
+            webView.dispatchTouchEvent(up)
+            up.recycle()
+            true
+        }.getOrDefault(false)
+    }
+
     private suspend fun inspectAndEnsureVideoPlaying(
         slotIdx: Int,
         allowClickPlayButton: Boolean,
-        preferNativePlayWhenNoButton: Boolean = true
+        preferNativePlayWhenNoButton: Boolean = true,
+        scrollPlayerIntoView: Boolean = false
     ): VideoPlaybackSnapshot = withTimeoutOrNull(2500L) {
         suspendCancellableCoroutine { cont ->
             val webView = activeWebViews[slotIdx]
@@ -1125,6 +1157,7 @@ class BrowserSessionManager(
             }
             val clickFlag = if (allowClickPlayButton) "true" else "false"
             val nativePlayFlag = if (preferNativePlayWhenNoButton) "true" else "false"
+            val scrollFlag = if (scrollPlayerIntoView) "true" else "false"
             val js = """
                 (function() {
                   try {
@@ -1138,14 +1171,27 @@ class BrowserSessionManager(
                       const r = el.getBoundingClientRect();
                       return r && r.width > 12 && r.height > 12;
                     };
+                    const getCenterNorm = function(el) {
+                      if (!el) return { x: -1, y: -1 };
+                      const r = el.getBoundingClientRect();
+                      const iw = window.innerWidth || document.documentElement.clientWidth || 1;
+                      const ih = window.innerHeight || document.documentElement.clientHeight || 1;
+                      if (!r || r.width <= 8 || r.height <= 8) return { x: -1, y: -1 };
+                      const cx = (r.left + r.width / 2) / iw;
+                      const cy = (r.top + r.height / 2) / ih;
+                      return { x: cx, y: cy };
+                    };
                     const findSafePlayButton = function() {
                       const selectors = [
                         '.big-play-button',
                         '.rmp-overlay-button',
                         '.video-play-button',
+                        '.rumble-play-button',
                         'button[aria-label*="play" i]',
                         '[role="button"][aria-label*="play" i]',
-                        'button[class*="play" i]'
+                        'button[class*="play" i]',
+                        'div[class*="big-play" i]',
+                        'div[class*="play-button" i]'
                       ];
                       const badWords = /pause|playlist|replay|autoplay|next|prev|share|like|follow|subscribe|comment|mute|volume|fullscreen|settings|speed|ad\b/i;
                       for (let s = 0; s < selectors.length; s++) {
@@ -1157,6 +1203,25 @@ class BrowserSessionManager(
                           const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.className || '')).toString();
                           if (badWords.test(label)) continue;
                           return el;
+                        }
+                      }
+                      return null;
+                    };
+                    const findPlayerContainer = function() {
+                      const selectors = [
+                        '#videoPlayer',
+                        '.videoPlayer',
+                        'iframe[src*="rumble.com/embed"]',
+                        'iframe[src*="youtube.com/embed"]',
+                        'iframe[src*="player.vimeo.com"]',
+                        'div[id*="rumble" i]',
+                        'div[class*="video-player" i]'
+                      ];
+                      for (let s = 0; s < selectors.length; s++) {
+                        const el = document.querySelector(selectors[s]);
+                        if (el && isTrulyVisible(el)) {
+                          const r = el.getBoundingClientRect();
+                          if (r && r.width >= 120 && r.height >= 80) return el;
                         }
                       }
                       return null;
@@ -1178,7 +1243,14 @@ class BrowserSessionManager(
                     }
 
                     const playBtn = findSafePlayButton();
+                    const playerFrame = findPlayerContainer();
+                    const tapTarget = playBtn || main || playerFrame;
+                    if ($scrollFlag && tapTarget && typeof tapTarget.scrollIntoView === 'function') {
+                      try { tapTarget.scrollIntoView({ block: 'center', inline: 'center' }); } catch (eS) {}
+                    }
+                    const tapNorm = getCenterNorm(tapTarget);
                     const playBtnVisible = !!playBtn;
+                    const playerFrameVisible = !!playerFrame;
                     let clickedPlay = false;
 
                     if (main) {
@@ -1188,17 +1260,14 @@ class BrowserSessionManager(
                       const isPlaying = !main.paused && !ended;
 
                       if (!ended && !isPlaying) {
-                        // Do NOT call main.play() and playBtn.click() in the same turn (prevents double-toggle pause).
+                        try { main.muted = true; } catch (eM) {}
+                        try { main.playsInline = true; } catch (eP) {}
                         if ($clickFlag && pageReady && playBtnVisible) {
-                          try { main.muted = true; } catch (eM) {}
-                          try { main.playsInline = true; } catch (eP) {}
                           if (typeof playBtn.click === 'function') {
                             playBtn.click();
                             clickedPlay = true;
                           }
                         } else if ($nativePlayFlag && pageReady && !playBtnVisible && main.readyState >= 2) {
-                          try { main.muted = true; } catch (eM) {}
-                          try { main.playsInline = true; } catch (eP) {}
                           try {
                             const pr = main.play();
                             if (pr && typeof pr.catch === 'function') pr.catch(function(){});
@@ -1212,6 +1281,9 @@ class BrowserSessionManager(
                         playing: !main.paused && !ended,
                         ended: ended,
                         playButtonVisible: playBtnVisible,
+                        playerFrameVisible: playerFrameVisible,
+                        tapXNorm: tapNorm.x,
+                        tapYNorm: tapNorm.y,
                         clickedPlay: clickedPlay,
                         currentTime: cur,
                         duration: dur
@@ -1229,6 +1301,9 @@ class BrowserSessionManager(
                       playing: false,
                       ended: false,
                       playButtonVisible: playBtnVisible,
+                      playerFrameVisible: playerFrameVisible,
+                      tapXNorm: tapNorm.x,
+                      tapYNorm: tapNorm.y,
                       clickedPlay: clickedPlay,
                       currentTime: 0,
                       duration: 0
@@ -1240,6 +1315,9 @@ class BrowserSessionManager(
                       playing: false,
                       ended: false,
                       playButtonVisible: false,
+                      playerFrameVisible: false,
+                      tapXNorm: -1,
+                      tapYNorm: -1,
                       clickedPlay: false,
                       currentTime: 0,
                       duration: 0
@@ -1262,6 +1340,9 @@ class BrowserSessionManager(
                             playing = obj.optBoolean("playing", false),
                             ended = obj.optBoolean("ended", false),
                             playButtonVisible = obj.optBoolean("playButtonVisible", false),
+                            playerFrameVisible = obj.optBoolean("playerFrameVisible", false),
+                            tapXNorm = obj.optDouble("tapXNorm", -1.0).takeIf { it.isFinite() } ?: -1.0,
+                            tapYNorm = obj.optDouble("tapYNorm", -1.0).takeIf { it.isFinite() } ?: -1.0,
                             clickedPlay = obj.optBoolean("clickedPlay", false),
                             currentTimeSec = obj.optDouble("currentTime", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
                             durationSec = obj.optDouble("duration", 0.0).takeIf { it.isFinite() && it > 0.0 } ?: 0.0
@@ -1305,11 +1386,9 @@ class BrowserSessionManager(
     private suspend fun runVideoWatchLifecycle(profile: BrowserProfileState) {
         val slotIdx = profile.index
         val profileId = profile.id
-        val fallbackTargetMs = (profile.totalScrollSeconds.coerceAtLeast(18)) * 1000L
         val scrollUpChance = profile.sessionArchetype.scrollUpChance
 
-        // 1. Wait until the site finishes loading (loadProgress == 100 & document.readyState == complete)
-        //    WITHOUT clicking anything early while player JS is still initializing.
+        // 1. Wait until the video page finishes loading completely WITHOUT clicking anything early.
         waitForInitialPageSettle(
             slotIdx = slotIdx,
             profileId = profileId,
@@ -1318,7 +1397,7 @@ class BrowserSessionManager(
         )
         if (!scope.isActive || masterJob?.isActive != true) return
 
-        // 2. Poll gently (no clicks) until the Play button is genuinely visible (or video is already playing).
+        // 2. Poll gently (no clicks) until Play button or video player frame is visibly ready (or already playing).
         var snapshot = VideoPlaybackSnapshot()
         val waitForPlayStartMs = System.currentTimeMillis()
         var waitSeconds = 0
@@ -1328,7 +1407,8 @@ class BrowserSessionManager(
             snapshot = inspectAndEnsureVideoPlaying(
                 slotIdx = slotIdx,
                 allowClickPlayButton = false,
-                preferNativePlayWhenNoButton = false
+                preferNativePlayWhenNoButton = false,
+                scrollPlayerIntoView = (waitSeconds == 0)
             )
             updateProfileById(profileId) {
                 it.copy(
@@ -1341,7 +1421,7 @@ class BrowserSessionManager(
                     videoPlaying = snapshot.playing,
                     videoEnded = snapshot.ended,
                     playButtonVisible = snapshot.playButtonVisible
-                ) || snapshot.playing || snapshot.ended
+                ) || snapshot.playing || snapshot.ended || (snapshot.pageReady && (snapshot.found || snapshot.playerFrameVisible))
             ) {
                 break
             }
@@ -1351,50 +1431,84 @@ class BrowserSessionManager(
         }
         if (!scope.isActive || masterJob?.isActive != true) return
 
-        // 3. Give the rendered Play button a brief moment so player click listeners are ready, then click Play once.
+        // 3. Dispatch a real trusted Android MotionEvent tap directly on the rendered Play button / player center
+        //    so Chromium/Rumble recognizes a genuine user gesture (event.isTrusted === true) and starts playback automatically.
         var lastPlayClickMs = -10_000L
         var playClickRetries = 0
         if (!snapshot.playing && !snapshot.ended) {
-            delay(900L)
+            delay(850L)
             if (!scope.isActive || masterJob?.isActive != true) return
             snapshot = inspectAndEnsureVideoPlaying(
                 slotIdx = slotIdx,
-                allowClickPlayButton = true,
-                preferNativePlayWhenNoButton = true
+                allowClickPlayButton = false,
+                preferNativePlayWhenNoButton = false,
+                scrollPlayerIntoView = true
             )
-            if (snapshot.clickedPlay) {
+            delay(250L)
+            val tapped = if (snapshot.tapXNorm in 0.02..0.98 && snapshot.tapYNorm in 0.02..0.98) {
+                dispatchTrustedTapOnWebView(slotIdx, snapshot.tapXNorm, snapshot.tapYNorm)
+            } else {
+                false
+            }
+            if (tapped) {
                 lastPlayClickMs = 0L
                 playClickRetries++
-                addLog("Browser #$slotIdx clicked Play after video page loaded")
+                addLog("Video Player #$slotIdx auto-tapped Play (trusted gesture)")
+            } else {
+                snapshot = inspectAndEnsureVideoPlaying(
+                    slotIdx = slotIdx,
+                    allowClickPlayButton = true,
+                    preferNativePlayWhenNoButton = true
+                )
+                if (snapshot.clickedPlay) {
+                    lastPlayClickMs = 0L
+                    playClickRetries++
+                    addLog("Video Player #$slotIdx clicked Play after video page loaded")
+                }
             }
-            // Wait 3s after Play click so video can buffer & begin playing without double-clicking.
+            // Allow buffering / start without double-tapping into pause.
             delay(3_000L)
             captureSlotPreview(slotIdx)
         }
 
-        // 4. Watch full video with normal scrolling only (zero link/page clicks, no hidden tab pause).
+        // 4. Watch for the exact selected Video Browser Timer with scroll-only behavior (zero link/ad clicks).
         var elapsedMs = 0L
         var lastCheckMs = -5_000L
         var lastScrollMs = 0L
+        var lastCurrentTimeSec = snapshot.currentTimeSec
         var nextScrollGapMs = Random.nextLong(3_500L, 8_500L)
 
         while (scope.isActive && masterJob?.isActive == true) {
             if (elapsedMs - lastCheckMs >= 2_500L) {
                 lastCheckMs = elapsedMs
-                val allowBtnClick = snapshot.pageReady &&
-                    snapshot.playButtonVisible &&
-                    !snapshot.playing &&
-                    !snapshot.ended &&
-                    playClickRetries < 4 &&
-                    (elapsedMs - lastPlayClickMs >= 5_000L)
                 snapshot = inspectAndEnsureVideoPlaying(
                     slotIdx = slotIdx,
-                    allowClickPlayButton = allowBtnClick,
-                    preferNativePlayWhenNoButton = !snapshot.playButtonVisible
+                    allowClickPlayButton = false,
+                    preferNativePlayWhenNoButton = (!snapshot.playButtonVisible && !snapshot.playing)
                 )
-                if (snapshot.clickedPlay) {
-                    lastPlayClickMs = elapsedMs
-                    playClickRetries++
+                val timeAdvancing = snapshot.currentTimeSec > lastCurrentTimeSec + 0.15
+                lastCurrentTimeSec = snapshot.currentTimeSec
+
+                if (!snapshot.playing && !timeAdvancing && !snapshot.ended &&
+                    snapshot.pageReady &&
+                    playClickRetries < 5 &&
+                    (elapsedMs - lastPlayClickMs >= 4_500L)
+                ) {
+                    if (snapshot.playButtonVisible && snapshot.tapXNorm in 0.02..0.98 && snapshot.tapYNorm in 0.02..0.98) {
+                        val tapped = dispatchTrustedTapOnWebView(slotIdx, snapshot.tapXNorm, snapshot.tapYNorm)
+                        if (tapped) {
+                            lastPlayClickMs = elapsedMs
+                            playClickRetries++
+                        }
+                    } else if (!snapshot.playButtonVisible && snapshot.found) {
+                        inspectAndEnsureVideoPlaying(
+                            slotIdx = slotIdx,
+                            allowClickPlayButton = false,
+                            preferNativePlayWhenNoButton = true
+                        )
+                        lastPlayClickMs = elapsedMs
+                        playClickRetries++
+                    }
                 }
             }
 
@@ -2058,7 +2172,13 @@ class BrowserSessionManager(
         webView.onResume()
         webView.resumeTimers()
         val ref = profile.trafficSource.referrerUrl
-        if (!ref.isNullOrBlank()) {
+        if (profile.isVideoSession && isDirectVideoFileUrl(url)) {
+            val baseOrigin = runCatching {
+                val u = java.net.URI(url)
+                if (!u.scheme.isNullOrBlank() && !u.host.isNullOrBlank()) "${u.scheme}://${u.host}/" else url
+            }.getOrDefault(url)
+            webView.loadDataWithBaseURL(baseOrigin, buildDirectVideoPlayerHtml(url), "text/html", "utf-8", url)
+        } else if (!ref.isNullOrBlank()) {
             webView.loadUrl(url, mapOf("Referer" to ref))
         } else {
             webView.loadUrl(url)
@@ -2867,6 +2987,52 @@ class BrowserSessionManager(
         ): Boolean {
             val targetMs = timerMinutes.coerceIn(1, 30) * 60_000L
             return elapsedMs >= targetMs
+        }
+
+        internal fun isDirectVideoFileUrl(url: String): Boolean {
+            val clean = url.trim().substringBefore('#').substringBefore('?').lowercase()
+            return clean.endsWith(".mp4") ||
+                clean.endsWith(".m3u8") ||
+                clean.endsWith(".webm") ||
+                clean.endsWith(".mov") ||
+                clean.endsWith(".m4v") ||
+                clean.endsWith(".ogg") ||
+                clean.endsWith(".ogv")
+        }
+
+        internal fun buildDirectVideoPlayerHtml(videoUrl: String): String {
+            val safeSrc = videoUrl
+                .replace("&", "&amp;")
+                .replace("\"", "&quot;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+            return """
+                <!DOCTYPE html>
+                <html>
+                <head>
+                  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+                  <style>
+                    html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;display:flex;align-items:center;justify-content:center;}
+                    video{width:100%;height:100%;max-height:100vh;object-fit:contain;background:#000;}
+                  </style>
+                </head>
+                <body>
+                  <video id="ppDirectPlayer" src="$safeSrc" autoplay muted playsinline controls loop preload="auto"></video>
+                  <script>
+                    (function(){
+                      var v = document.getElementById('ppDirectPlayer');
+                      if (!v) return;
+                      v.muted = true;
+                      v.playsInline = true;
+                      var tryPlay = function(){ try { var p = v.play(); if (p && p.catch) p.catch(function(){}); } catch(e){} };
+                      v.addEventListener('canplay', tryPlay);
+                      tryPlay();
+                      setTimeout(tryPlay, 400);
+                    })();
+                  </script>
+                </body>
+                </html>
+            """.trimIndent()
         }
 
         internal fun selectNextUnusedSingleProxyCandidate(

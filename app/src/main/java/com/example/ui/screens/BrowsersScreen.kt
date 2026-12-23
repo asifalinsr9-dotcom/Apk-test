@@ -314,7 +314,11 @@ private fun BrowserProfileCard(
                     Spacer(modifier = Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = profile.pageTitle.ifBlank { "Browser #${profile.index} • Gen ${profile.generation}" },
+                            text = if (profile.isVideoSession) {
+                                "Video Player #${profile.index} • ${profile.pageTitle.ifBlank { "Auto-Play" }}"
+                            } else {
+                                profile.pageTitle.ifBlank { "Browser #${profile.index} • Gen ${profile.generation}" }
+                            },
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
@@ -689,7 +693,11 @@ fun LiveBrowserInspectorOverlay(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Browser #${profile.index} (Gen #${profile.generation}) • ${profile.pageTitle.ifBlank { "Live View" }}",
+                            text = if (profile.isVideoSession) {
+                                "Video Player #${profile.index} (Gen #${profile.generation}) • ${profile.pageTitle.ifBlank { "Live Video" }}"
+                            } else {
+                                "Browser #${profile.index} (Gen #${profile.generation}) • ${profile.pageTitle.ifBlank { "Live View" }}"
+                            },
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
