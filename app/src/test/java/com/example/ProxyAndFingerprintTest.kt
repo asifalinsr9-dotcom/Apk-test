@@ -832,5 +832,66 @@ class ProxyAndFingerprintTest {
         assertTrue(html.contains("muted"))
         assertTrue(html.contains("playsinline"))
         assertTrue(html.contains("a=1&amp;b=2"))
+        assertTrue(html.contains("if (!v.paused || v.ended) return;"))
+        assertTrue(html.contains("once: true"))
+    }
+
+    @Test
+    fun videoPlayCheck_retriesAtMostOnceAndNeverTogglesPlayingOrIframeVideo() {
+        // Already playing -> never retry / toggle
+        assertTrue(
+            !com.example.browser.BrowserSessionManager.shouldRetryVideoPlayAfterCheck(
+                alreadyRetried = false,
+                videoPlaying = true,
+                videoEnded = false,
+                timeAdvancing = false,
+                videoElementFound = true,
+                pageReady = true
+            )
+        )
+        // Playback time advancing -> never retry / toggle
+        assertTrue(
+            !com.example.browser.BrowserSessionManager.shouldRetryVideoPlayAfterCheck(
+                alreadyRetried = false,
+                videoPlaying = false,
+                videoEnded = false,
+                timeAdvancing = true,
+                videoElementFound = true,
+                pageReady = true
+            )
+        )
+        // Cross-origin iframe (video element not inspectable) -> never blindly retry / toggle
+        assertTrue(
+            !com.example.browser.BrowserSessionManager.shouldRetryVideoPlayAfterCheck(
+                alreadyRetried = false,
+                videoPlaying = false,
+                videoEnded = false,
+                timeAdvancing = false,
+                videoElementFound = false,
+                pageReady = true
+            )
+        )
+        // Already retried once -> stop completely
+        assertTrue(
+            !com.example.browser.BrowserSessionManager.shouldRetryVideoPlayAfterCheck(
+                alreadyRetried = true,
+                videoPlaying = false,
+                videoEnded = false,
+                timeAdvancing = false,
+                videoElementFound = true,
+                pageReady = true
+            )
+        )
+        // Provably paused real <video> element on loaded page, first check -> allow single retry
+        assertTrue(
+            com.example.browser.BrowserSessionManager.shouldRetryVideoPlayAfterCheck(
+                alreadyRetried = false,
+                videoPlaying = false,
+                videoEnded = false,
+                timeAdvancing = false,
+                videoElementFound = true,
+                pageReady = true
+            )
+        )
     }
 }

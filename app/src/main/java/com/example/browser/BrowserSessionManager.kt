@@ -1193,13 +1193,16 @@ class BrowserSessionManager(
                         'div[class*="big-play" i]',
                         'div[class*="play-button" i]'
                       ];
-                      const badWords = /pause|playlist|replay|autoplay|next|prev|share|like|follow|subscribe|comment|mute|volume|fullscreen|settings|speed|ad\b/i;
+                      const badWords = /pause|playing|playlist|replay|autoplay|next|prev|share|like|follow|subscribe|comment|mute|volume|fullscreen|settings|speed|ad\b/i;
                       for (let s = 0; s < selectors.length; s++) {
                         const list = document.querySelectorAll(selectors[s]);
                         for (let i = 0; i < list.length; i++) {
                           const el = list[i];
                           if (!el || el.tagName === 'A' || el.closest('a')) continue;
                           if (!isTrulyVisible(el)) continue;
+                          if (el.getAttribute('aria-pressed') === 'true') continue;
+                          const dataState = (el.getAttribute('data-state') || '').toLowerCase();
+                          if (dataState === 'playing' || dataState === 'pause') continue;
                           const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.className || '')).toString();
                           if (badWords.test(label)) continue;
                           return el;
@@ -1280,10 +1283,10 @@ class BrowserSessionManager(
                         found: true,
                         playing: !main.paused && !ended,
                         ended: ended,
-                        playButtonVisible: playBtnVisible,
+                        playButtonVisible: isPlaying ? false : playBtnVisible,
                         playerFrameVisible: playerFrameVisible,
-                        tapXNorm: tapNorm.x,
-                        tapYNorm: tapNorm.y,
+                        tapXNorm: isPlaying ? -1 : tapNorm.x,
+                        tapYNorm: isPlaying ? -1 : tapNorm.y,
                         clickedPlay: clickedPlay,
                         currentTime: cur,
                         duration: dur
@@ -1383,6 +1386,139 @@ class BrowserSessionManager(
         runCatching { webView.evaluateJavascript(js, null) }
     }
 
+    /**
+     * Safely detects and accepts cookie-consent / GDPR banners on video pages without touching
+     * video player controls, navigation links, ads, or reject/settings buttons.
+     */
+    private suspend fun tryAcceptCookieConsent(slotIdx: Int): Boolean = withTimeoutOrNull(1800L) {
+        suspendCancellableCoroutine { cont ->
+            val webView = activeWebViews[slotIdx]
+            if (webView == null) {
+                if (cont.isActive) cont.resume(false)
+                return@suspendCancellableCoroutine
+            }
+            val js = """
+                (function() {
+                  try {
+                    const isVisible = function(el) {
+                      if (!el) return false;
+                      const style = window.getComputedStyle(el);
+                      if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
+                      if (parseFloat(style.opacity || '1') < 0.1) return false;
+                      if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+                      const r = el.getBoundingClientRect();
+                      return r && r.width >= 24 && r.height >= 18;
+                    };
+                    const isInsidePlayer = function(el) {
+                      return !!(el.closest && el.closest('#videoPlayer, .videoPlayer, video, .rmp-container, [class*="video-player" i]'));
+                    };
+                    const rejectWords = /reject|decline|deny|disagree|refuse|manage|setting|preference|customi[sz]e|option|more\s+info|learn\s+more|privacy|policy|necessary\s+only|essential\s+only|only\s+essential|save\s+preference|do\s+not\s+sell|opt\s*out/i;
+                    const exactAcceptRegex = /^(accept(\s+all)?(\s+cookies?)?|i\s+accept|accept\s*(&|and)\s*continue|accept\s*(&|and)\s*close|agree(\s*(&|and)\s*(continue|close|proceed))?|agree\s+to\s+all|allow\s+all(\s+cookies?)?|allow\s+cookies?|i\s+agree|got\s+it|ok,?\s*got\s+it|continue\s+with\s+all|yes,?\s*i\s+accept|yes,?\s*i\s+agree|ok,?\s*accept(\s+all)?)$/i;
+                    const bannerAcceptRegex = /(accept\s+all(\s+cookies?)?|accept\s+cookies?|allow\s+all(\s+cookies?)?|accept\s*(&|and)\s*continue|agree\s*(&|and)\s*close|agree\s+to\s+all|i\s+accept\s+cookies?)/i;
+
+                    const clickCandidate = function(doc) {
+                      if (!doc) return false;
+                      const directSelectors = [
+                        '#onetrust-accept-btn-handler',
+                        '#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll',
+                        '#CybotCookiebotDialogBodyButtonAccept',
+                        '.qc-cmp2-summary-buttons button[mode="primary"]',
+                        'button#didomi-notice-agree-button',
+                        'button.fc-cta-consent',
+                        'button.fc-primary-button',
+                        'button[data-testid*="accept-all" i]',
+                        'button[data-testid*="cookie-accept" i]',
+                        'button[id*="accept-cookie" i]',
+                        'button[id*="cookie-accept" i]',
+                        'button[id*="accept-all" i]',
+                        'button[class*="accept-cookie" i]',
+                        'button[class*="cookie-accept" i]',
+                        'button[class*="consent-accept" i]',
+                        'button[aria-label*="accept all" i]',
+                        'button[aria-label*="accept cookies" i]',
+                        '.cc-allow',
+                        '.cc-btn.cc-allow'
+                      ];
+                      for (let i = 0; i < directSelectors.length; i++) {
+                        const list = doc.querySelectorAll(directSelectors[i]);
+                        for (let j = 0; j < list.length; j++) {
+                          const el = list[j];
+                          if (!el || el.getAttribute('data-pp-cookie-clicked') === '1') continue;
+                          if (isInsidePlayer(el) || !isVisible(el)) continue;
+                          const label = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).replace(/\s+/g, ' ').trim();
+                          if (rejectWords.test(label)) continue;
+                          el.setAttribute('data-pp-cookie-clicked', '1');
+                          el.click();
+                          return true;
+                        }
+                      }
+
+                      const containerSelectors = [
+                        '#rumble-cookie-banner',
+                        '[id*="cookie" i]',
+                        '[class*="cookie" i]',
+                        '[id*="consent" i]',
+                        '[class*="consent" i]',
+                        '[id*="gdpr" i]',
+                        '[class*="gdpr" i]',
+                        '[id*="privacy-banner" i]',
+                        '[role="dialog"]',
+                        '[aria-modal="true"]'
+                      ];
+                      const containers = doc.querySelectorAll(containerSelectors.join(','));
+                      for (let c = 0; c < containers.length; c++) {
+                        const box = containers[c];
+                        if (!box || isInsidePlayer(box) || !isVisible(box)) continue;
+                        const boxText = ((box.innerText || box.textContent || '') + ' ' + (box.className || '') + ' ' + (box.id || '')).toString();
+                        if (!/cookie|consent|gdpr|privacy|tracking|terms/i.test(boxText)) continue;
+                        const buttons = box.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"], a');
+                        for (let b = 0; b < buttons.length; b++) {
+                          const el = buttons[b];
+                          if (!el || el.getAttribute('data-pp-cookie-clicked') === '1') continue;
+                          if (isInsidePlayer(el) || !isVisible(el)) continue;
+                          const rawText = (el.innerText || el.textContent || el.value || '').replace(/\s+/g, ' ').trim();
+                          const ariaText = (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+                          const combined = (rawText + ' ' + ariaText).trim();
+                          if (!combined || combined.length > 60) continue;
+                          if (rejectWords.test(combined)) continue;
+                          const matched = exactAcceptRegex.test(rawText) ||
+                            exactAcceptRegex.test(ariaText) ||
+                            (el.tagName !== 'A' && bannerAcceptRegex.test(combined));
+                          if (matched) {
+                            el.setAttribute('data-pp-cookie-clicked', '1');
+                            el.click();
+                            return true;
+                          }
+                        }
+                      }
+                      return false;
+                    };
+
+                    if (clickCandidate(document)) return '1';
+                    const frames = document.querySelectorAll('iframe');
+                    for (let f = 0; f < frames.length; f++) {
+                      try {
+                        const fDoc = frames[f].contentDocument || (frames[f].contentWindow && frames[f].contentWindow.document);
+                        if (fDoc && clickCandidate(fDoc)) return '1';
+                      } catch (eF) {}
+                    }
+                    return '0';
+                  } catch (e) {
+                    return '0';
+                  }
+                })();
+            """.trimIndent()
+            runCatching {
+                webView.evaluateJavascript(js) { raw ->
+                    val clicked = raw?.trim('"', ' ') == "1"
+                    if (cont.isActive) cont.resume(clicked)
+                }
+            }.onFailure {
+                if (cont.isActive) cont.resume(false)
+            }
+        }
+    } ?: false
+
     private suspend fun runVideoWatchLifecycle(profile: BrowserProfileState) {
         val slotIdx = profile.index
         val profileId = profile.id
@@ -1397,13 +1533,24 @@ class BrowserSessionManager(
         )
         if (!scope.isActive || masterJob?.isActive != true) return
 
-        // 2. Poll gently (no clicks) until Play button or video player frame is visibly ready (or already playing).
+        // Accept any cookie consent banner right after load so it cannot block the video player.
+        if (tryAcceptCookieConsent(slotIdx)) {
+            addLog("Video Player #$slotIdx accepted cookies")
+            delay(650L)
+            if (!scope.isActive || masterJob?.isActive != true) return
+        }
+
+        // 2. Poll gently (no clicks on video) until Play button or video player frame is visibly ready (or already playing).
         var snapshot = VideoPlaybackSnapshot()
         val waitForPlayStartMs = System.currentTimeMillis()
         var waitSeconds = 0
         while (scope.isActive && masterJob?.isActive == true &&
             System.currentTimeMillis() - waitForPlayStartMs < 18_000L
         ) {
+            if (waitSeconds % 2 == 1 && tryAcceptCookieConsent(slotIdx)) {
+                addLog("Video Player #$slotIdx accepted cookies")
+                delay(500L)
+            }
             snapshot = inspectAndEnsureVideoPlaying(
                 slotIdx = slotIdx,
                 allowClickPlayButton = false,
@@ -1431,12 +1578,15 @@ class BrowserSessionManager(
         }
         if (!scope.isActive || masterJob?.isActive != true) return
 
-        // 3. Dispatch a real trusted Android MotionEvent tap directly on the rendered Play button / player center
-        //    so Chromium/Rumble recognizes a genuine user gesture (event.isTrusted === true) and starts playback automatically.
-        var lastPlayClickMs = -10_000L
-        var playClickRetries = 0
-        if (!snapshot.playing && !snapshot.ended) {
-            delay(850L)
+        // 3. Play ONCE, then verify once whether playback started. Never loop play/pause toggles.
+        var playbackLocked = snapshot.playing || snapshot.ended
+        if (!playbackLocked) {
+            if (tryAcceptCookieConsent(slotIdx)) {
+                addLog("Video Player #$slotIdx accepted cookies")
+                delay(500L)
+                if (!scope.isActive || masterJob?.isActive != true) return
+            }
+            delay(700L)
             if (!scope.isActive || masterJob?.isActive != true) return
             snapshot = inspectAndEnsureVideoPlaying(
                 slotIdx = slotIdx,
@@ -1445,70 +1595,98 @@ class BrowserSessionManager(
                 scrollPlayerIntoView = true
             )
             delay(250L)
-            val tapped = if (snapshot.tapXNorm in 0.02..0.98 && snapshot.tapYNorm in 0.02..0.98) {
-                dispatchTrustedTapOnWebView(slotIdx, snapshot.tapXNorm, snapshot.tapYNorm)
-            } else {
-                false
-            }
-            if (tapped) {
-                lastPlayClickMs = 0L
-                playClickRetries++
-                addLog("Video Player #$slotIdx auto-tapped Play (trusted gesture)")
-            } else {
-                snapshot = inspectAndEnsureVideoPlaying(
+            val preTapTimeSec = snapshot.currentTimeSec
+
+            // Re-check playing state right before tapping so we never tap an already auto-playing video into pause.
+            if (!snapshot.playing && !snapshot.ended) {
+                val tapped = if (snapshot.tapXNorm in 0.02..0.98 && snapshot.tapYNorm in 0.02..0.98) {
+                    dispatchTrustedTapOnWebView(slotIdx, snapshot.tapXNorm, snapshot.tapYNorm)
+                } else {
+                    false
+                }
+                if (tapped) {
+                    addLog("Video Player #$slotIdx tapped Play once")
+                } else {
+                    snapshot = inspectAndEnsureVideoPlaying(
+                        slotIdx = slotIdx,
+                        allowClickPlayButton = true,
+                        preferNativePlayWhenNoButton = true
+                    )
+                    if (snapshot.clickedPlay) {
+                        addLog("Video Player #$slotIdx clicked Play once")
+                    }
+                }
+
+                // Wait for buffering / playback to start, then check ONCE.
+                delay(3_500L)
+                if (!scope.isActive || masterJob?.isActive != true) return
+                val checkSnap = inspectAndEnsureVideoPlaying(
                     slotIdx = slotIdx,
-                    allowClickPlayButton = true,
-                    preferNativePlayWhenNoButton = true
+                    allowClickPlayButton = false,
+                    preferNativePlayWhenNoButton = false
                 )
-                if (snapshot.clickedPlay) {
-                    lastPlayClickMs = 0L
-                    playClickRetries++
-                    addLog("Video Player #$slotIdx clicked Play after video page loaded")
+                val timeAdvancing = checkSnap.currentTimeSec > preTapTimeSec + 0.15
+                snapshot = checkSnap
+
+                if (checkSnap.playing || timeAdvancing || checkSnap.ended) {
+                    addLog("Video Player #$slotIdx verified playing")
+                } else if (shouldRetryVideoPlayAfterCheck(
+                        alreadyRetried = false,
+                        videoPlaying = checkSnap.playing,
+                        videoEnded = checkSnap.ended,
+                        timeAdvancing = timeAdvancing,
+                        videoElementFound = checkSnap.found,
+                        pageReady = checkSnap.pageReady
+                    )
+                ) {
+                    // At most ONE retry, only when a real <video> element is provably still paused.
+                    if (tryAcceptCookieConsent(slotIdx)) {
+                        addLog("Video Player #$slotIdx accepted cookies")
+                        delay(500L)
+                    }
+                    val retrySnap = inspectAndEnsureVideoPlaying(
+                        slotIdx = slotIdx,
+                        allowClickPlayButton = false,
+                        preferNativePlayWhenNoButton = false
+                    )
+                    if (!retrySnap.playing && !retrySnap.ended) {
+                        if (retrySnap.playButtonVisible && retrySnap.tapXNorm in 0.02..0.98 && retrySnap.tapYNorm in 0.02..0.98) {
+                            dispatchTrustedTapOnWebView(slotIdx, retrySnap.tapXNorm, retrySnap.tapYNorm)
+                        } else {
+                            inspectAndEnsureVideoPlaying(
+                                slotIdx = slotIdx,
+                                allowClickPlayButton = false,
+                                preferNativePlayWhenNoButton = true
+                            )
+                        }
+                        addLog("Video Player #$slotIdx single play retry executed")
+                        delay(3_000L)
+                        snapshot = inspectAndEnsureVideoPlaying(
+                            slotIdx = slotIdx,
+                            allowClickPlayButton = false,
+                            preferNativePlayWhenNoButton = false
+                        )
+                    } else {
+                        snapshot = retrySnap
+                    }
                 }
             }
-            // Allow buffering / start without double-tapping into pause.
-            delay(3_000L)
             captureSlotPreview(slotIdx)
+            playbackLocked = true
         }
 
-        // 4. Watch for the exact selected Video Browser Timer with scroll-only behavior (zero link/ad clicks).
+        // 4. Watch for the exact selected Video Browser Timer with scroll-only behavior.
+        //    Playback is locked — NEVER click/tap/toggle Play again for the rest of the session.
         var elapsedMs = 0L
-        var lastCheckMs = -5_000L
+        var lastCookieCheckMs = 0L
         var lastScrollMs = 0L
-        var lastCurrentTimeSec = snapshot.currentTimeSec
         var nextScrollGapMs = Random.nextLong(3_500L, 8_500L)
 
         while (scope.isActive && masterJob?.isActive == true) {
-            if (elapsedMs - lastCheckMs >= 2_500L) {
-                lastCheckMs = elapsedMs
-                snapshot = inspectAndEnsureVideoPlaying(
-                    slotIdx = slotIdx,
-                    allowClickPlayButton = false,
-                    preferNativePlayWhenNoButton = (!snapshot.playButtonVisible && !snapshot.playing)
-                )
-                val timeAdvancing = snapshot.currentTimeSec > lastCurrentTimeSec + 0.15
-                lastCurrentTimeSec = snapshot.currentTimeSec
-
-                if (!snapshot.playing && !timeAdvancing && !snapshot.ended &&
-                    snapshot.pageReady &&
-                    playClickRetries < 5 &&
-                    (elapsedMs - lastPlayClickMs >= 4_500L)
-                ) {
-                    if (snapshot.playButtonVisible && snapshot.tapXNorm in 0.02..0.98 && snapshot.tapYNorm in 0.02..0.98) {
-                        val tapped = dispatchTrustedTapOnWebView(slotIdx, snapshot.tapXNorm, snapshot.tapYNorm)
-                        if (tapped) {
-                            lastPlayClickMs = elapsedMs
-                            playClickRetries++
-                        }
-                    } else if (!snapshot.playButtonVisible && snapshot.found) {
-                        inspectAndEnsureVideoPlaying(
-                            slotIdx = slotIdx,
-                            allowClickPlayButton = false,
-                            preferNativePlayWhenNoButton = true
-                        )
-                        lastPlayClickMs = elapsedMs
-                        playClickRetries++
-                    }
+            if (playbackLocked && elapsedMs - lastCookieCheckMs >= 6_000L) {
+                lastCookieCheckMs = elapsedMs
+                if (tryAcceptCookieConsent(slotIdx)) {
+                    addLog("Video Player #$slotIdx accepted cookies")
                 }
             }
 
@@ -2981,6 +3159,20 @@ class BrowserSessionManager(
             return pageReady && !videoPlaying && !videoEnded && playButtonVisible
         }
 
+        internal fun shouldRetryVideoPlayAfterCheck(
+            alreadyRetried: Boolean,
+            videoPlaying: Boolean,
+            videoEnded: Boolean,
+            timeAdvancing: Boolean,
+            videoElementFound: Boolean,
+            pageReady: Boolean
+        ): Boolean {
+            if (alreadyRetried) return false
+            if (videoPlaying || videoEnded || timeAdvancing) return false
+            if (!pageReady) return false
+            return videoElementFound
+        }
+
         internal fun shouldFinishVideoTimer(
             elapsedMs: Long,
             timerMinutes: Int
@@ -3024,8 +3216,14 @@ class BrowserSessionManager(
                       if (!v) return;
                       v.muted = true;
                       v.playsInline = true;
-                      var tryPlay = function(){ try { var p = v.play(); if (p && p.catch) p.catch(function(){}); } catch(e){} };
-                      v.addEventListener('canplay', tryPlay);
+                      var tryPlay = function(){
+                        try {
+                          if (!v.paused || v.ended) return;
+                          var p = v.play();
+                          if (p && p.catch) p.catch(function(){});
+                        } catch(e){}
+                      };
+                      v.addEventListener('canplay', tryPlay, { once: true });
                       tryPlay();
                       setTimeout(tryPlay, 400);
                     })();
