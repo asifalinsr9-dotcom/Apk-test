@@ -91,6 +91,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun selectVideoWatchDurationMinutes(minutes: Int) {
+        viewModelScope.launch {
+            repository.saveVideoWatchDurationMinutes(minutes.coerceIn(1, 30))
+        }
+    }
+
     fun selectProfileCount(count: Int) {
         if (count !in listOf(5, 10, 20)) return
         viewModelScope.launch {
@@ -422,6 +428,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 targetUrls = parsedUrls,
                 videoUrls = startVideoUrls,
                 targetVideoViews = currentSettings.targetVideoViews,
+                videoWatchDurationMinutes = currentSettings.videoWatchDurationMinutes,
                 profileCount = currentSettings.profileCount,
                 liveProxies = liveList,
                 customCookies = customCookies,

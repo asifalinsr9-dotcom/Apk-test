@@ -31,7 +31,8 @@ data class RunnerSettings(
     val autoUtmEnabled: Boolean = true,
     val avgSessionDurationMinutes: Int = 3,
     val videoUrl: String = "",
-    val targetVideoViews: Int = 0
+    val targetVideoViews: Int = 0,
+    val videoWatchDurationMinutes: Int = 3
 ) {
     val targetBouncePercent: Float
         get() = targetBounceRateTenths.coerceIn(0, 400) / 10f
@@ -58,6 +59,7 @@ class ProxyRepository(
         val AVG_SESSION_DURATION_MINUTES = intPreferencesKey("avg_session_duration_minutes")
         val VIDEO_URL = stringPreferencesKey("video_url")
         val TARGET_VIDEO_VIEWS = intPreferencesKey("target_video_views")
+        val VIDEO_WATCH_DURATION_MINUTES = intPreferencesKey("video_watch_duration_minutes")
     }
 
     val allProxies: Flow<List<ProxyEntity>> = proxyDao.observeAllProxies()
@@ -89,7 +91,8 @@ class ProxyRepository(
                 autoUtmEnabled = prefs[Keys.AUTO_UTM_ENABLED] ?: true,
                 avgSessionDurationMinutes = (prefs[Keys.AVG_SESSION_DURATION_MINUTES] ?: 3).coerceIn(1, 10),
                 videoUrl = prefs[Keys.VIDEO_URL] ?: "",
-                targetVideoViews = (prefs[Keys.TARGET_VIDEO_VIEWS] ?: 0).coerceIn(0, 1_000_000)
+                targetVideoViews = (prefs[Keys.TARGET_VIDEO_VIEWS] ?: 0).coerceIn(0, 1_000_000),
+                videoWatchDurationMinutes = (prefs[Keys.VIDEO_WATCH_DURATION_MINUTES] ?: 3).coerceIn(1, 30)
             )
         }
 
@@ -216,6 +219,12 @@ class ProxyRepository(
     suspend fun saveTargetVideoViews(views: Int) {
         context.dataStore.edit { prefs ->
             prefs[Keys.TARGET_VIDEO_VIEWS] = views.coerceIn(0, 1_000_000)
+        }
+    }
+
+    suspend fun saveVideoWatchDurationMinutes(minutes: Int) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.VIDEO_WATCH_DURATION_MINUTES] = minutes.coerceIn(1, 30)
         }
     }
 }

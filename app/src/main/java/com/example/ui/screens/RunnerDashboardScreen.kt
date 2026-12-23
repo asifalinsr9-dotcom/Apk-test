@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.automirrored.rounded.TrendingUp
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
@@ -117,6 +118,7 @@ fun RunnerDashboardScreen(
     onUrlChange: (String) -> Unit,
     onVideoUrlChange: (String) -> Unit,
     onTargetVideoViewsChange: (Int) -> Unit,
+    onVideoWatchDurationChange: (Int) -> Unit,
     onTrafficSourceSelect: (TrafficSource) -> Unit,
     onProxyPoolModeSelect: (ProxyPoolMode) -> Unit,
     onProfileCountSelect: (Int) -> Unit,
@@ -869,6 +871,113 @@ fun RunnerDashboardScreen(
                                 )
                             }
                         }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    val activeVideoMin = settings.videoWatchDurationMinutes.coerceIn(1, 30)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Timer,
+                                contentDescription = "Video browser timer",
+                                tint = VioletNode,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Video Browser Timer",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        StatusPill(
+                            label = "$activeVideoMin min",
+                            color = VioletNode,
+                            containerColor = VioletContainer,
+                            dot = false
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Separate timer for video browsers: closes after $activeVideoMin min and opens a new browser automatically.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(1, 2, 3, 5, 10, 15).forEach { presetMin ->
+                            val isSelected = activeVideoMin == presetMin
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(enabled = !sessionState.isRunning) {
+                                        onVideoWatchDurationChange(presetMin)
+                                    }
+                                    .testTag("video_timer_preset_$presetMin"),
+                                color = if (isSelected) VioletContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) VioletNode else MaterialTheme.colorScheme.outline
+                                )
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 2.dp, vertical = 8.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        text = "${presetMin}m",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isSelected) VioletNode else MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Slider(
+                        value = activeVideoMin.toFloat(),
+                        onValueChange = { onVideoWatchDurationChange(it.roundToInt().coerceIn(1, 30)) },
+                        valueRange = 1f..30f,
+                        steps = 28,
+                        enabled = !sessionState.isRunning,
+                        colors = SliderDefaults.colors(
+                            thumbColor = VioletNode,
+                            activeTrackColor = VioletNode,
+                            inactiveTrackColor = MaterialTheme.colorScheme.surfaceVariant
+                        ),
+                        modifier = Modifier.testTag("video_timer_slider")
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "1 min",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "30 min",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }

@@ -752,4 +752,70 @@ class ProxyAndFingerprintTest {
             )
         )
     }
+
+    @Test
+    fun shouldTriggerInitialPlayClick_waitsForPageLoadAndVisibleButton() {
+        // Still loading -> never click
+        assertTrue(
+            !com.example.browser.BrowserSessionManager.shouldTriggerInitialPlayClick(
+                pageReady = false,
+                videoPlaying = false,
+                videoEnded = false,
+                playButtonVisible = true
+            )
+        )
+        // Page ready, play button not rendered yet -> wait
+        assertTrue(
+            !com.example.browser.BrowserSessionManager.shouldTriggerInitialPlayClick(
+                pageReady = true,
+                videoPlaying = false,
+                videoEnded = false,
+                playButtonVisible = false
+            )
+        )
+        // Already playing or ended -> never click
+        assertTrue(
+            !com.example.browser.BrowserSessionManager.shouldTriggerInitialPlayClick(
+                pageReady = true,
+                videoPlaying = true,
+                videoEnded = false,
+                playButtonVisible = true
+            )
+        )
+        assertTrue(
+            !com.example.browser.BrowserSessionManager.shouldTriggerInitialPlayClick(
+                pageReady = true,
+                videoPlaying = false,
+                videoEnded = true,
+                playButtonVisible = true
+            )
+        )
+        // Page loaded AND play button visible AND paused -> click Play
+        assertTrue(
+            com.example.browser.BrowserSessionManager.shouldTriggerInitialPlayClick(
+                pageReady = true,
+                videoPlaying = false,
+                videoEnded = false,
+                playButtonVisible = true
+            )
+        )
+    }
+
+    @Test
+    fun videoWatchDuration_defaultsThreeMinutesAndRotatesOnSelectedTimer() {
+        val defaultSettings = com.example.data.RunnerSettings()
+        assertEquals(3, defaultSettings.videoWatchDurationMinutes)
+
+        // Separate video timer runs until selected minutes are reached
+        assertTrue(!com.example.browser.BrowserSessionManager.shouldFinishVideoTimer(119_000L, 2))
+        assertTrue(com.example.browser.BrowserSessionManager.shouldFinishVideoTimer(120_000L, 2))
+        assertTrue(!com.example.browser.BrowserSessionManager.shouldFinishVideoTimer(299_000L, 5))
+        assertTrue(com.example.browser.BrowserSessionManager.shouldFinishVideoTimer(300_000L, 5))
+
+        // Clamped between 1 and 30 minutes
+        assertTrue(com.example.browser.BrowserSessionManager.shouldFinishVideoTimer(60_000L, 0))
+        assertTrue(!com.example.browser.BrowserSessionManager.shouldFinishVideoTimer(59_000L, 0))
+        assertTrue(!com.example.browser.BrowserSessionManager.shouldFinishVideoTimer(29 * 60_000L, 60))
+        assertTrue(com.example.browser.BrowserSessionManager.shouldFinishVideoTimer(30 * 60_000L, 60))
+    }
 }

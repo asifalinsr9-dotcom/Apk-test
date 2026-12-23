@@ -147,6 +147,7 @@ data class RunnerSessionState(
     val bouncedSessionsCount: Int = 0,
     val targetVideoViews: Int = 0,
     val videoViewsCompleted: Int = 0,
+    val videoWatchDurationMinutes: Int = 3,
     val profiles: List<BrowserProfileState> = emptyList(),
     val logs: List<SessionLogEntry> = emptyList()
 ) {
@@ -202,6 +203,7 @@ class BrowserSessionManager(
     private var activeAutoUtmEnabled: Boolean = true
     private var activeVideoUrls: Set<String> = emptySet()
     private var activeTargetVideoViews: Int = 0
+    private var activeVideoWatchDurationMinutes: Int = 3
     private val pacingLock = Any()
     private var plannedSessionsCount: Int = 0
     private var plannedBouncesCount: Int = 0
@@ -277,6 +279,7 @@ class BrowserSessionManager(
         targetUrls: List<String>,
         videoUrls: List<String> = emptyList(),
         targetVideoViews: Int = 0,
+        videoWatchDurationMinutes: Int = 3,
         profileCount: Int,
         liveProxies: List<ProxyEntity>,
         customCookies: List<CustomCookie> = emptyList(),
@@ -296,6 +299,7 @@ class BrowserSessionManager(
         if (cleanedUrls.isEmpty()) return
         activeVideoUrls = cleanedVideoUrls.map { it.trim().trimEnd('/').lowercase() }.toSet()
         activeTargetVideoViews = if (cleanedVideoUrls.isNotEmpty()) targetVideoViews.coerceIn(0, 1_000_000) else 0
+        activeVideoWatchDurationMinutes = videoWatchDurationMinutes.coerceIn(1, 30)
         latestLiveProxies = liveProxies
         activeCustomCookies = customCookies
         activeTrafficSource = trafficSource
@@ -464,6 +468,7 @@ class BrowserSessionManager(
                     bouncedSessionsCount = 0,
                     targetVideoViews = activeTargetVideoViews,
                     videoViewsCompleted = 0,
+                    videoWatchDurationMinutes = activeVideoWatchDurationMinutes,
                     profiles = initialProfiles
                 )
             }
@@ -1097,16 +1102,20 @@ class BrowserSessionManager(
     }
 
     private data class VideoPlaybackSnapshot(
+        val pageReady: Boolean = false,
         val found: Boolean = false,
         val playing: Boolean = false,
         val ended: Boolean = false,
+        val playButtonVisible: Boolean = false,
+        val clickedPlay: Boolean = false,
         val currentTimeSec: Double = 0.0,
         val durationSec: Double = 0.0
     )
 
     private suspend fun inspectAndEnsureVideoPlaying(
         slotIdx: Int,
-        allowClickPlayButton: Boolean
+        allowClickPlayButton: Boolean,
+        preferNativePlayWhenNoButton: Boolean = true
     ): VideoPlaybackSnapshot = withTimeoutOrNull(2500L) {
         suspendCancellableCoroutine { cont ->
             val webView = activeWebViews[slotIdx]
@@ -1115,16 +1124,21 @@ class BrowserSessionManager(
                 return@suspendCancellableCoroutine
             }
             val clickFlag = if (allowClickPlayButton) "true" else "false"
+            val nativePlayFlag = if (preferNativePlayWhenNoButton) "true" else "false"
             val js = """
                 (function() {
                   try {
-                    const isVisible = function(el) {
+                    const pageReady = document.readyState === 'complete';
+                    const isTrulyVisible = function(el) {
                       if (!el) return false;
+                      const style = window.getComputedStyle(el);
+                      if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
+                      if (parseFloat(style.opacity || '1') < 0.1) return false;
+                      if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
                       const r = el.getBoundingClientRect();
-                      return r && r.width > 8 && r.height > 8;
+                      return r && r.width > 12 && r.height > 12;
                     };
-                    const clickSafePlayButton = function() {
-                      if (!$clickFlag) return false;
+                    const findSafePlayButton = function() {
                       const selectors = [
                         '.big-play-button',
                         '.rmp-overlay-button',
@@ -1139,16 +1153,13 @@ class BrowserSessionManager(
                         for (let i = 0; i < list.length; i++) {
                           const el = list[i];
                           if (!el || el.tagName === 'A' || el.closest('a')) continue;
-                          if (!isVisible(el)) continue;
+                          if (!isTrulyVisible(el)) continue;
                           const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.className || '')).toString();
                           if (badWords.test(label)) continue;
-                          if (typeof el.click === 'function') {
-                            el.click();
-                            return true;
-                          }
+                          return el;
                         }
                       }
-                      return false;
+                      return null;
                     };
 
                     const videos = Array.from(document.querySelectorAll('video'));
@@ -1166,37 +1177,73 @@ class BrowserSessionManager(
                       }
                     }
 
+                    const playBtn = findSafePlayButton();
+                    const playBtnVisible = !!playBtn;
+                    let clickedPlay = false;
+
                     if (main) {
                       const dur = Number.isFinite(main.duration) && main.duration > 0 ? main.duration : 0;
                       const cur = Number.isFinite(main.currentTime) && main.currentTime >= 0 ? main.currentTime : 0;
                       const ended = !!main.ended;
-                      if (!ended) {
-                        try { main.muted = true; } catch (eM) {}
-                        try { main.playsInline = true; } catch (eP) {}
-                        try { main.autoplay = true; } catch (eA) {}
-                        if (main.paused) {
+                      const isPlaying = !main.paused && !ended;
+
+                      if (!ended && !isPlaying) {
+                        // Do NOT call main.play() and playBtn.click() in the same turn (prevents double-toggle pause).
+                        if ($clickFlag && pageReady && playBtnVisible) {
+                          try { main.muted = true; } catch (eM) {}
+                          try { main.playsInline = true; } catch (eP) {}
+                          if (typeof playBtn.click === 'function') {
+                            playBtn.click();
+                            clickedPlay = true;
+                          }
+                        } else if ($nativePlayFlag && pageReady && !playBtnVisible && main.readyState >= 2) {
+                          try { main.muted = true; } catch (eM) {}
+                          try { main.playsInline = true; } catch (eP) {}
                           try {
                             const pr = main.play();
                             if (pr && typeof pr.catch === 'function') pr.catch(function(){});
                           } catch (ePlay) {}
-                          if (main.paused) {
-                            clickSafePlayButton();
-                          }
                         }
                       }
+
                       return JSON.stringify({
+                        pageReady: pageReady,
                         found: true,
                         playing: !main.paused && !ended,
                         ended: ended,
+                        playButtonVisible: playBtnVisible,
+                        clickedPlay: clickedPlay,
                         currentTime: cur,
                         duration: dur
                       });
                     }
 
-                    clickSafePlayButton();
-                    return JSON.stringify({ found: false, playing: false, ended: false, currentTime: 0, duration: 0 });
+                    if ($clickFlag && pageReady && playBtnVisible && typeof playBtn.click === 'function') {
+                      playBtn.click();
+                      clickedPlay = true;
+                    }
+
+                    return JSON.stringify({
+                      pageReady: pageReady,
+                      found: false,
+                      playing: false,
+                      ended: false,
+                      playButtonVisible: playBtnVisible,
+                      clickedPlay: clickedPlay,
+                      currentTime: 0,
+                      duration: 0
+                    });
                   } catch (e) {
-                    return JSON.stringify({ found: false, playing: false, ended: false, currentTime: 0, duration: 0 });
+                    return JSON.stringify({
+                      pageReady: false,
+                      found: false,
+                      playing: false,
+                      ended: false,
+                      playButtonVisible: false,
+                      clickedPlay: false,
+                      currentTime: 0,
+                      duration: 0
+                    });
                   }
                 })();
             """.trimIndent()
@@ -1210,9 +1257,12 @@ class BrowserSessionManager(
                             else -> org.json.JSONObject()
                         }
                         VideoPlaybackSnapshot(
+                            pageReady = obj.optBoolean("pageReady", false),
                             found = obj.optBoolean("found", false),
                             playing = obj.optBoolean("playing", false),
                             ended = obj.optBoolean("ended", false),
+                            playButtonVisible = obj.optBoolean("playButtonVisible", false),
+                            clickedPlay = obj.optBoolean("clickedPlay", false),
                             currentTimeSec = obj.optDouble("currentTime", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
                             durationSec = obj.optDouble("duration", 0.0).takeIf { it.isFinite() && it > 0.0 } ?: 0.0
                         )
@@ -1258,60 +1308,107 @@ class BrowserSessionManager(
         val fallbackTargetMs = (profile.totalScrollSeconds.coerceAtLeast(18)) * 1000L
         val scrollUpChance = profile.sessionArchetype.scrollUpChance
 
-        // Wait briefly for player UI to mount, then click ONLY Play to start the video
-        val initWait = profile.initialWaitSeconds.coerceIn(3, 8)
-        var snapshot = inspectAndEnsureVideoPlaying(slotIdx, allowClickPlayButton = true)
-        for (sec in initWait downTo 1) {
-            if (!scope.isActive || masterJob?.isActive != true) return
+        // 1. Wait until the site finishes loading (loadProgress == 100 & document.readyState == complete)
+        //    WITHOUT clicking anything early while player JS is still initializing.
+        waitForInitialPageSettle(
+            slotIdx = slotIdx,
+            profileId = profileId,
+            maxWaitMs = 15_000L,
+            minProgress = 100
+        )
+        if (!scope.isActive || masterJob?.isActive != true) return
+
+        // 2. Poll gently (no clicks) until the Play button is genuinely visible (or video is already playing).
+        var snapshot = VideoPlaybackSnapshot()
+        val waitForPlayStartMs = System.currentTimeMillis()
+        var waitSeconds = 0
+        while (scope.isActive && masterJob?.isActive == true &&
+            System.currentTimeMillis() - waitForPlayStartMs < 18_000L
+        ) {
+            snapshot = inspectAndEnsureVideoPlaying(
+                slotIdx = slotIdx,
+                allowClickPlayButton = false,
+                preferNativePlayWhenNoButton = false
+            )
             updateProfileById(profileId) {
-                it.copy(phase = BrowserPhase.WAITING_10S, phaseRemainingSeconds = sec)
+                it.copy(
+                    phase = BrowserPhase.WAITING_10S,
+                    phaseRemainingSeconds = (18 - waitSeconds).coerceAtLeast(1)
+                )
             }
-            if (!snapshot.playing && !snapshot.ended && sec % 2 == 0) {
-                snapshot = inspectAndEnsureVideoPlaying(slotIdx, allowClickPlayButton = true)
+            if (shouldTriggerInitialPlayClick(
+                    pageReady = snapshot.pageReady,
+                    videoPlaying = snapshot.playing,
+                    videoEnded = snapshot.ended,
+                    playButtonVisible = snapshot.playButtonVisible
+                ) || snapshot.playing || snapshot.ended
+            ) {
+                break
             }
-            if (sec % 2 == 0) captureSlotPreview(slotIdx)
-            delay(1000L)
+            if (waitSeconds % 2 == 0) captureSlotPreview(slotIdx)
+            delay(750L)
+            waitSeconds++
+        }
+        if (!scope.isActive || masterJob?.isActive != true) return
+
+        // 3. Give the rendered Play button a brief moment so player click listeners are ready, then click Play once.
+        var lastPlayClickMs = -10_000L
+        var playClickRetries = 0
+        if (!snapshot.playing && !snapshot.ended) {
+            delay(900L)
+            if (!scope.isActive || masterJob?.isActive != true) return
+            snapshot = inspectAndEnsureVideoPlaying(
+                slotIdx = slotIdx,
+                allowClickPlayButton = true,
+                preferNativePlayWhenNoButton = true
+            )
+            if (snapshot.clickedPlay) {
+                lastPlayClickMs = 0L
+                playClickRetries++
+                addLog("Browser #$slotIdx clicked Play after video page loaded")
+            }
+            // Wait 3s after Play click so video can buffer & begin playing without double-clicking.
+            delay(3_000L)
+            captureSlotPreview(slotIdx)
         }
 
-        // Watch full video with normal scrolling only (zero link/page clicks, no hidden tab pause)
+        // 4. Watch full video with normal scrolling only (zero link/page clicks, no hidden tab pause).
         var elapsedMs = 0L
         var lastCheckMs = -5_000L
         var lastScrollMs = 0L
         var nextScrollGapMs = Random.nextLong(3_500L, 8_500L)
-        var playClickRetries = 0
 
         while (scope.isActive && masterJob?.isActive == true) {
-            if (elapsedMs - lastCheckMs >= 2_000L) {
+            if (elapsedMs - lastCheckMs >= 2_500L) {
                 lastCheckMs = elapsedMs
-                val allowBtnClick = !snapshot.playing && !snapshot.ended && playClickRetries < 6
-                snapshot = inspectAndEnsureVideoPlaying(slotIdx, allowClickPlayButton = allowBtnClick)
-                if (allowBtnClick && !snapshot.playing) {
+                val allowBtnClick = snapshot.pageReady &&
+                    snapshot.playButtonVisible &&
+                    !snapshot.playing &&
+                    !snapshot.ended &&
+                    playClickRetries < 4 &&
+                    (elapsedMs - lastPlayClickMs >= 5_000L)
+                snapshot = inspectAndEnsureVideoPlaying(
+                    slotIdx = slotIdx,
+                    allowClickPlayButton = allowBtnClick,
+                    preferNativePlayWhenNoButton = !snapshot.playButtonVisible
+                )
+                if (snapshot.clickedPlay) {
+                    lastPlayClickMs = elapsedMs
                     playClickRetries++
                 }
             }
 
-            if (shouldFinishVideoWatch(
+            if (shouldFinishVideoTimer(
                     elapsedMs = elapsedMs,
-                    fallbackTargetMs = fallbackTargetMs,
-                    videoFound = snapshot.found,
-                    videoEnded = snapshot.ended,
-                    videoDurationSec = snapshot.durationSec,
-                    videoCurrentTimeSec = snapshot.currentTimeSec
+                    timerMinutes = activeVideoWatchDurationMinutes
                 )
             ) {
                 break
             }
 
-            val remainingSec = if (snapshot.found && snapshot.durationSec > 5.0) {
-                (snapshot.durationSec - snapshot.currentTimeSec).toInt().coerceAtLeast(0)
-            } else {
-                ((fallbackTargetMs - elapsedMs) / 1000L).toInt().coerceAtLeast(0)
-            }
-            val displayTotalSec = if (snapshot.found && snapshot.durationSec > 5.0) {
-                snapshot.durationSec.toInt().coerceAtLeast(1)
-            } else {
-                profile.totalScrollSeconds.coerceAtLeast(1)
-            }
+            val videoTimerTotalMs = activeVideoWatchDurationMinutes.coerceIn(1, 30) * 60_000L
+            val remainingSec = ((videoTimerTotalMs - elapsedMs) / 1000L).toInt().coerceAtLeast(0)
+            val displayTotalSec = (videoTimerTotalMs / 1000L).toInt().coerceAtLeast(1)
 
             if (elapsedMs - lastScrollMs >= nextScrollGapMs) {
                 lastScrollMs = elapsedMs
@@ -2753,6 +2850,23 @@ class BrowserSessionManager(
                 return elapsedMs >= maxExpectedMs
             }
             return elapsedMs >= fallbackTargetMs
+        }
+
+        internal fun shouldTriggerInitialPlayClick(
+            pageReady: Boolean,
+            videoPlaying: Boolean,
+            videoEnded: Boolean,
+            playButtonVisible: Boolean
+        ): Boolean {
+            return pageReady && !videoPlaying && !videoEnded && playButtonVisible
+        }
+
+        internal fun shouldFinishVideoTimer(
+            elapsedMs: Long,
+            timerMinutes: Int
+        ): Boolean {
+            val targetMs = timerMinutes.coerceIn(1, 30) * 60_000L
+            return elapsedMs >= targetMs
         }
 
         internal fun selectNextUnusedSingleProxyCandidate(
