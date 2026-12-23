@@ -239,6 +239,8 @@ fun ProxyPulseApp(
                         sessionState = sessionState,
                         requestsRouted = requestsRouted,
                         onUrlChange = viewModel::updateTargetUrl,
+                        onVideoUrlChange = viewModel::updateVideoUrl,
+                        onTargetVideoViewsChange = viewModel::updateTargetVideoViews,
                         onTrafficSourceSelect = viewModel::selectTrafficSource,
                         onProxyPoolModeSelect = viewModel::selectProxyPoolMode,
                         onProfileCountSelect = viewModel::selectProfileCount,

@@ -638,4 +638,118 @@ class ProxyAndFingerprintTest {
             )
         }
     }
+
+    @Test
+    fun videoLinks_defaultsEmptyAndMatchesNormalizedRumbleUrls() {
+        val defaultSettings = com.example.data.RunnerSettings()
+        assertEquals("", defaultSettings.videoUrl)
+
+        val rawRumble = """
+            https://rumble.com/v1abcde-sample-video.html
+            rumble.com/v2xyz12-another-clip.html/
+        """.trimIndent()
+        val parsed = com.example.data.UrlParser.parseLinks(rawRumble)
+        assertEquals(2, parsed.size)
+
+        val normalizedSet = parsed.map { it.trim().trimEnd('/').lowercase() }.toSet()
+        assertTrue(
+            com.example.browser.BrowserSessionManager.isVideoSessionUrl(
+                "https://rumble.com/v1abcde-sample-video.html",
+                normalizedSet
+            )
+        )
+        assertTrue(
+            com.example.browser.BrowserSessionManager.isVideoSessionUrl(
+                "https://rumble.com/v2xyz12-another-clip.html",
+                normalizedSet
+            )
+        )
+        assertTrue(
+            !com.example.browser.BrowserSessionManager.isVideoSessionUrl(
+                "https://example.com/article",
+                normalizedSet
+            )
+        )
+        assertTrue(
+            !com.example.browser.BrowserSessionManager.isVideoSessionUrl(
+                "https://rumble.com/v1abcde-sample-video.html",
+                emptySet()
+            )
+        )
+    }
+
+    @Test
+    fun targetVideoViews_defaultsUnlimitedAndStopsAtExactTarget() {
+        val defaultSettings = com.example.data.RunnerSettings()
+        assertEquals(0, defaultSettings.targetVideoViews)
+
+        // 0 means unlimited -> never auto-stops
+        assertTrue(!com.example.browser.BrowserSessionManager.hasReachedVideoViewTarget(100, 0))
+        assertTrue(!com.example.browser.BrowserSessionManager.hasReachedVideoViewTarget(10_000, 0))
+
+        // Positive targets stop exactly once completed >= target
+        assertTrue(!com.example.browser.BrowserSessionManager.hasReachedVideoViewTarget(99, 100))
+        assertTrue(com.example.browser.BrowserSessionManager.hasReachedVideoViewTarget(100, 100))
+        assertTrue(com.example.browser.BrowserSessionManager.hasReachedVideoViewTarget(101, 100))
+        assertTrue(!com.example.browser.BrowserSessionManager.hasReachedVideoViewTarget(9_999, 10_000))
+        assertTrue(com.example.browser.BrowserSessionManager.hasReachedVideoViewTarget(10_000, 10_000))
+    }
+
+    @Test
+    fun shouldFinishVideoWatch_watchesFullVideoAndFallsBackSafely() {
+        // 7-min video should NOT stop at 3-min fallback timer while still playing
+        assertTrue(
+            !com.example.browser.BrowserSessionManager.shouldFinishVideoWatch(
+                elapsedMs = 180_000L,
+                fallbackTargetMs = 180_000L,
+                videoFound = true,
+                videoEnded = false,
+                videoDurationSec = 420.0,
+                videoCurrentTimeSec = 175.0
+            )
+        )
+        // Stops once video finishes
+        assertTrue(
+            com.example.browser.BrowserSessionManager.shouldFinishVideoWatch(
+                elapsedMs = 421_000L,
+                fallbackTargetMs = 180_000L,
+                videoFound = true,
+                videoEnded = true,
+                videoDurationSec = 420.0,
+                videoCurrentTimeSec = 420.0
+            )
+        )
+        // Stops once within last second of full video duration
+        assertTrue(
+            com.example.browser.BrowserSessionManager.shouldFinishVideoWatch(
+                elapsedMs = 90_000L,
+                fallbackTargetMs = 180_000L,
+                videoFound = true,
+                videoEnded = false,
+                videoDurationSec = 90.0,
+                videoCurrentTimeSec = 89.2
+            )
+        )
+        // Falls back to session duration when no <video> duration is exposed
+        assertTrue(
+            !com.example.browser.BrowserSessionManager.shouldFinishVideoWatch(
+                elapsedMs = 120_000L,
+                fallbackTargetMs = 180_000L,
+                videoFound = false,
+                videoEnded = false,
+                videoDurationSec = 0.0,
+                videoCurrentTimeSec = 0.0
+            )
+        )
+        assertTrue(
+            com.example.browser.BrowserSessionManager.shouldFinishVideoWatch(
+                elapsedMs = 180_000L,
+                fallbackTargetMs = 180_000L,
+                videoFound = false,
+                videoEnded = false,
+                videoDurationSec = 0.0,
+                videoCurrentTimeSec = 0.0
+            )
+        )
+    }
 }

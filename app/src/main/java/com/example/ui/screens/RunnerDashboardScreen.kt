@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Cookie
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.OndemandVideo
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Schedule
@@ -114,6 +115,8 @@ fun RunnerDashboardScreen(
     sessionState: RunnerSessionState,
     requestsRouted: Long,
     onUrlChange: (String) -> Unit,
+    onVideoUrlChange: (String) -> Unit,
+    onTargetVideoViewsChange: (Int) -> Unit,
     onTrafficSourceSelect: (TrafficSource) -> Unit,
     onProxyPoolModeSelect: (ProxyPoolMode) -> Unit,
     onProfileCountSelect: (Int) -> Unit,
@@ -132,6 +135,17 @@ fun RunnerDashboardScreen(
     val clipboardManager = LocalClipboardManager.current
     var urlDraft by remember(settings.targetUrl) { mutableStateOf(settings.targetUrl) }
     val parsedLinks = remember(urlDraft) { UrlParser.parseLinks(urlDraft) }
+    var videoUrlDraft by remember(settings.videoUrl) { mutableStateOf(settings.videoUrl) }
+    val parsedVideoLinks = remember(videoUrlDraft) { UrlParser.parseLinks(videoUrlDraft) }
+    var videoViewsDraft by remember {
+        mutableStateOf(if (settings.targetVideoViews > 0) settings.targetVideoViews.toString() else "")
+    }
+    androidx.compose.runtime.LaunchedEffect(settings.targetVideoViews) {
+        val currentParsed = videoViewsDraft.toIntOrNull()?.coerceIn(0, 1_000_000) ?: 0
+        if (currentParsed != settings.targetVideoViews) {
+            videoViewsDraft = if (settings.targetVideoViews > 0) settings.targetVideoViews.toString() else ""
+        }
+    }
     val parsedCookies = remember(settings.rawCookies) { CookieParser.parse(settings.rawCookies) }
     var showCookiesDialog by remember { mutableStateOf(false) }
     var trafficSourceExpanded by remember { mutableStateOf(false) }
@@ -639,6 +653,221 @@ fun RunnerDashboardScreen(
                                 enabled = !sessionState.isRunning,
                                 modifier = Modifier.testTag("auto_utm_switch")
                             )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Video Link(s) Input Card (Optional — Rumble / Video)
+        item {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.OndemandVideo,
+                                contentDescription = "Video URLs",
+                                tint = VioletNode,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Video Links (Rumble / Video)",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        StatusPill(
+                            label = when (parsedVideoLinks.size) {
+                                0 -> "0 Videos"
+                                1 -> "1 Video"
+                                else -> "${parsedVideoLinks.size} Videos • Random"
+                            },
+                            color = if (parsedVideoLinks.isNotEmpty()) VioletNode else MaterialTheme.colorScheme.onSurfaceVariant,
+                            containerColor = if (parsedVideoLinks.isNotEmpty()) VioletContainer else MaterialTheme.colorScheme.surfaceVariant,
+                            dot = false
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Optional: Paste 1 or more video links (e.g. Rumble). Runs alongside website links with muted auto-play and watch dwell.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = videoUrlDraft,
+                        onValueChange = {
+                            videoUrlDraft = it
+                            onVideoUrlChange(it)
+                        },
+                        enabled = !sessionState.isRunning,
+                        singleLine = false,
+                        minLines = 2,
+                        maxLines = 5,
+                        label = { Text("Video URL(s) — 1 per line") },
+                        placeholder = { Text("https://rumble.com/v...\nhttps://rumble.com/v...") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = null
+                            )
+                        },
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Uri,
+                            imeAction = ImeAction.Default
+                        ),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = VioletNode,
+                            unfocusedBorderColor = MaterialTheme.colorScheme.outline
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("video_url_input")
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val clipText = clipboardManager.getText()?.text.orEmpty()
+                                if (clipText.isNotBlank()) {
+                                    val updated = if (videoUrlDraft.isBlank()) {
+                                        clipText
+                                    } else {
+                                        videoUrlDraft.trimEnd() + "\n" + clipText
+                                    }
+                                    videoUrlDraft = updated
+                                    onVideoUrlChange(updated)
+                                }
+                            },
+                            enabled = !sessionState.isRunning,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("paste_video_links_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentPaste,
+                                contentDescription = "Paste video links",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Paste Video Links", style = MaterialTheme.typography.labelMedium)
+                        }
+
+                        if (videoUrlDraft.isNotEmpty()) {
+                            OutlinedButton(
+                                onClick = {
+                                    videoUrlDraft = ""
+                                    onVideoUrlChange("")
+                                },
+                                enabled = !sessionState.isRunning,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                border = BorderStroke(1.dp, CoralDead.copy(alpha = 0.5f)),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = CoralDead),
+                                modifier = Modifier.testTag("clear_video_links_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Clear,
+                                    contentDescription = "Clear video links",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Clear", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    OutlinedTextField(
+                        value = videoViewsDraft,
+                        onValueChange = { raw ->
+                            val digits = raw.filter { it.isDigit() }.take(7)
+                            videoViewsDraft = digits
+                            val parsedViews = digits.toIntOrNull()?.coerceIn(0, 1_000_000) ?: 0
+                            onTargetVideoViewsChange(parsedViews)
+                        },
+                        enabled = !sessionState.isRunning,
+                        singleLine = true,
+                        label = { Text("Target Video Views (0 = Unlimited)") },
+                        placeholder = { Text("e.g. 100, 200, 10000") },
+                        supportingText = {
+                            Text("Auto-stops when completed video views reach this target.")
+                        },
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Number,
+                            imeAction = ImeAction.Done
+                        ),
+                        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = VioletNode,
+                            unfocusedBorderColor = MaterialTheme.colorScheme.outline
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("target_video_views_input")
+                    )
+
+                    if (sessionState.videoViewsCompleted > 0 || (sessionState.isRunning && parsedVideoLinks.isNotEmpty())) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Surface(
+                            color = VioletContainer.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, VioletNode.copy(alpha = 0.35f))
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                val target = sessionState.targetVideoViews
+                                val label = if (target > 0) {
+                                    "Video Views: ${sessionState.videoViewsCompleted} / $target"
+                                } else {
+                                    "Video Views: ${sessionState.videoViewsCompleted} (Unlimited)"
+                                }
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                val statusText = when {
+                                    target > 0 && sessionState.videoViewsCompleted >= target -> "Done"
+                                    sessionState.isRunning -> "Running"
+                                    else -> "Stopped"
+                                }
+                                Text(
+                                    text = statusText,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (statusText == "Done") EmeraldLive else VioletNode,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
                 }

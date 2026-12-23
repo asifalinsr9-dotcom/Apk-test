@@ -102,6 +102,7 @@ data class BrowserProfileState(
     val index: Int,
     val generation: Int = 1,
     val isArticleExplorer: Boolean = false,
+    val isVideoSession: Boolean = false,
     val articleOpened: Boolean = false,
     val fingerprint: BrowserFingerprint,
     val assignedProxy: ProxyEntity?,
@@ -144,6 +145,8 @@ data class RunnerSessionState(
     val avgSessionDurationMinutes: Int = 3,
     val engagedSessionsCount: Int = 0,
     val bouncedSessionsCount: Int = 0,
+    val targetVideoViews: Int = 0,
+    val videoViewsCompleted: Int = 0,
     val profiles: List<BrowserProfileState> = emptyList(),
     val logs: List<SessionLogEntry> = emptyList()
 ) {
@@ -197,6 +200,8 @@ class BrowserSessionManager(
     private var activeTargetBounceRateTenths: Int = 200
     private var activeAvgSessionDurationMinutes: Int = 3
     private var activeAutoUtmEnabled: Boolean = true
+    private var activeVideoUrls: Set<String> = emptySet()
+    private var activeTargetVideoViews: Int = 0
     private val pacingLock = Any()
     private var plannedSessionsCount: Int = 0
     private var plannedBouncesCount: Int = 0
@@ -225,6 +230,7 @@ class BrowserSessionManager(
     private val rotationCounter = AtomicInteger(0)
     private val engagedCounter = AtomicInteger(0)
     private val bouncedCounter = AtomicInteger(0)
+    private val videoViewsCounter = AtomicInteger(0)
 
     fun registerBackgroundHost(container: FrameLayout) {
         backgroundHost = container
@@ -269,6 +275,8 @@ class BrowserSessionManager(
 
     fun startAutomation(
         targetUrls: List<String>,
+        videoUrls: List<String> = emptyList(),
+        targetVideoViews: Int = 0,
         profileCount: Int,
         liveProxies: List<ProxyEntity>,
         customCookies: List<CustomCookie> = emptyList(),
@@ -282,8 +290,12 @@ class BrowserSessionManager(
     ) {
         stopAutomation(clearProxyAsync = false)
 
-        val cleanedUrls = targetUrls.map { normalizeUrl(it) }.filter { it.contains('.') }
+        val cleanedWebsiteUrls = targetUrls.map { normalizeUrl(it) }.filter { it.contains('.') }
+        val cleanedVideoUrls = videoUrls.map { normalizeUrl(it) }.filter { it.contains('.') }
+        val cleanedUrls = (cleanedWebsiteUrls + cleanedVideoUrls).distinct()
         if (cleanedUrls.isEmpty()) return
+        activeVideoUrls = cleanedVideoUrls.map { it.trim().trimEnd('/').lowercase() }.toSet()
+        activeTargetVideoViews = if (cleanedVideoUrls.isNotEmpty()) targetVideoViews.coerceIn(0, 1_000_000) else 0
         latestLiveProxies = liveProxies
         activeCustomCookies = customCookies
         activeTrafficSource = trafficSource
@@ -300,6 +312,7 @@ class BrowserSessionManager(
             rotationCounter.set(0)
             engagedCounter.set(0)
             bouncedCounter.set(0)
+            videoViewsCounter.set(0)
             synchronized(pacingLock) {
                 plannedSessionsCount = 0
                 plannedBouncesCount = 0
@@ -425,10 +438,12 @@ class BrowserSessionManager(
 
             clearAndIsolateNativeStorage()
 
-            val summaryUrl = if (cleanedUrls.size == 1) {
-                cleanedUrls.first()
-            } else {
-                "${cleanedUrls.size} random links"
+            val summaryUrl = when {
+                cleanedVideoUrls.isEmpty() && cleanedWebsiteUrls.size == 1 -> cleanedWebsiteUrls.first()
+                cleanedVideoUrls.isEmpty() -> "${cleanedWebsiteUrls.size} random links"
+                cleanedWebsiteUrls.isEmpty() && cleanedVideoUrls.size == 1 -> "Video: ${cleanedVideoUrls.first()}"
+                cleanedWebsiteUrls.isEmpty() -> "${cleanedVideoUrls.size} video links"
+                else -> "${cleanedWebsiteUrls.size} web • ${cleanedVideoUrls.size} video"
             }
 
             _sessionState.update {
@@ -447,6 +462,8 @@ class BrowserSessionManager(
                     avgSessionDurationMinutes = activeAvgSessionDurationMinutes,
                     engagedSessionsCount = 0,
                     bouncedSessionsCount = 0,
+                    targetVideoViews = activeTargetVideoViews,
+                    videoViewsCompleted = 0,
                     profiles = initialProfiles
                 )
             }
@@ -637,7 +654,8 @@ class BrowserSessionManager(
             countryCode = hintCc
         )
         val rawChosenUrl = cleanedUrls.random()
-        val chosenUrl = if (activeAutoUtmEnabled) {
+        val isVideo = isVideoSessionUrl(rawChosenUrl, activeVideoUrls)
+        val chosenUrl = if (activeAutoUtmEnabled && !isVideo) {
             trafficSource.appendUtmParamsIfMissing(rawChosenUrl)
         } else {
             rawChosenUrl
@@ -673,7 +691,8 @@ class BrowserSessionManager(
             id = fp.profileId,
             index = slotIdx,
             generation = generation,
-            isArticleExplorer = isArticleExplorer && !archetype.isBounce,
+            isArticleExplorer = isArticleExplorer && !archetype.isBounce && !isVideo,
+            isVideoSession = isVideo,
             articleOpened = false,
             fingerprint = fp,
             assignedProxy = assignedProxy,
@@ -948,6 +967,7 @@ class BrowserSessionManager(
             runSingleProfileLifecycle(currentProfile)
 
             if (!scope.isActive || masterJob?.isActive != true) break
+            if (hasReachedVideoViewTarget(videoViewsCounter.get(), activeTargetVideoViews)) break
 
             // Immediately close ONLY this browser & auto-start a fresh randomized profile without waiting on other browsers
             generation++
@@ -959,6 +979,7 @@ class BrowserSessionManager(
 
             delay(Random.nextLong(350L, 950L))
             if (!scope.isActive || masterJob?.isActive != true) break
+            if (hasReachedVideoViewTarget(videoViewsCounter.get(), activeTargetVideoViews)) break
 
             val (nextProxy, nextIp) = if (liveProxies.isNotEmpty()) {
                 resolveUniqueProxyAndIp(slotIdx, liveProxies, previousIp, previousProxyId)
@@ -1075,6 +1096,271 @@ class BrowserSessionManager(
         runCatching { webView.evaluateJavascript(js, null) }
     }
 
+    private data class VideoPlaybackSnapshot(
+        val found: Boolean = false,
+        val playing: Boolean = false,
+        val ended: Boolean = false,
+        val currentTimeSec: Double = 0.0,
+        val durationSec: Double = 0.0
+    )
+
+    private suspend fun inspectAndEnsureVideoPlaying(
+        slotIdx: Int,
+        allowClickPlayButton: Boolean
+    ): VideoPlaybackSnapshot = withTimeoutOrNull(2500L) {
+        suspendCancellableCoroutine { cont ->
+            val webView = activeWebViews[slotIdx]
+            if (webView == null) {
+                if (cont.isActive) cont.resume(VideoPlaybackSnapshot())
+                return@suspendCancellableCoroutine
+            }
+            val clickFlag = if (allowClickPlayButton) "true" else "false"
+            val js = """
+                (function() {
+                  try {
+                    const isVisible = function(el) {
+                      if (!el) return false;
+                      const r = el.getBoundingClientRect();
+                      return r && r.width > 8 && r.height > 8;
+                    };
+                    const clickSafePlayButton = function() {
+                      if (!$clickFlag) return false;
+                      const selectors = [
+                        '.big-play-button',
+                        '.rmp-overlay-button',
+                        '.video-play-button',
+                        'button[aria-label*="play" i]',
+                        '[role="button"][aria-label*="play" i]',
+                        'button[class*="play" i]'
+                      ];
+                      const badWords = /pause|playlist|replay|autoplay|next|prev|share|like|follow|subscribe|comment|mute|volume|fullscreen|settings|speed|ad\b/i;
+                      for (let s = 0; s < selectors.length; s++) {
+                        const list = document.querySelectorAll(selectors[s]);
+                        for (let i = 0; i < list.length; i++) {
+                          const el = list[i];
+                          if (!el || el.tagName === 'A' || el.closest('a')) continue;
+                          if (!isVisible(el)) continue;
+                          const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.className || '')).toString();
+                          if (badWords.test(label)) continue;
+                          if (typeof el.click === 'function') {
+                            el.click();
+                            return true;
+                          }
+                        }
+                      }
+                      return false;
+                    };
+
+                    const videos = Array.from(document.querySelectorAll('video'));
+                    let main = null;
+                    let bestScore = -1;
+                    for (let i = 0; i < videos.length; i++) {
+                      const v = videos[i];
+                      const r = v.getBoundingClientRect();
+                      const area = (r ? r.width * r.height : 0);
+                      const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+                      const score = area + (dur * 10);
+                      if (score > bestScore) {
+                        bestScore = score;
+                        main = v;
+                      }
+                    }
+
+                    if (main) {
+                      const dur = Number.isFinite(main.duration) && main.duration > 0 ? main.duration : 0;
+                      const cur = Number.isFinite(main.currentTime) && main.currentTime >= 0 ? main.currentTime : 0;
+                      const ended = !!main.ended;
+                      if (!ended) {
+                        try { main.muted = true; } catch (eM) {}
+                        try { main.playsInline = true; } catch (eP) {}
+                        try { main.autoplay = true; } catch (eA) {}
+                        if (main.paused) {
+                          try {
+                            const pr = main.play();
+                            if (pr && typeof pr.catch === 'function') pr.catch(function(){});
+                          } catch (ePlay) {}
+                          if (main.paused) {
+                            clickSafePlayButton();
+                          }
+                        }
+                      }
+                      return JSON.stringify({
+                        found: true,
+                        playing: !main.paused && !ended,
+                        ended: ended,
+                        currentTime: cur,
+                        duration: dur
+                      });
+                    }
+
+                    clickSafePlayButton();
+                    return JSON.stringify({ found: false, playing: false, ended: false, currentTime: 0, duration: 0 });
+                  } catch (e) {
+                    return JSON.stringify({ found: false, playing: false, ended: false, currentTime: 0, duration: 0 });
+                  }
+                })();
+            """.trimIndent()
+            runCatching {
+                webView.evaluateJavascript(js) { raw ->
+                    val parsed = runCatching {
+                        val unwrapped = org.json.JSONTokener(raw ?: "{}").nextValue()
+                        val obj = when (unwrapped) {
+                            is String -> org.json.JSONObject(unwrapped)
+                            is org.json.JSONObject -> unwrapped
+                            else -> org.json.JSONObject()
+                        }
+                        VideoPlaybackSnapshot(
+                            found = obj.optBoolean("found", false),
+                            playing = obj.optBoolean("playing", false),
+                            ended = obj.optBoolean("ended", false),
+                            currentTimeSec = obj.optDouble("currentTime", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+                            durationSec = obj.optDouble("duration", 0.0).takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+                        )
+                    }.getOrDefault(VideoPlaybackSnapshot())
+                    if (cont.isActive) cont.resume(parsed)
+                }
+            }.onFailure {
+                if (cont.isActive) cont.resume(VideoPlaybackSnapshot())
+            }
+        }
+    } ?: VideoPlaybackSnapshot()
+
+    /**
+     * Pure scroll-only gesture for video sessions: smoothly scrolls up/down without dispatching
+     * any touchstart/touchend/click events that could accidentally tap links, ads, or player controls.
+     */
+    private fun performScrollOnlyNoClick(slotIdx: Int, deltaY: Int) {
+        val webView = activeWebViews[slotIdx] ?: return
+        val js = """
+            (function() {
+              try {
+                const maxY = Math.max(0, (document.documentElement.scrollHeight || document.body.scrollHeight || 0) - window.innerHeight);
+                const curY = window.scrollY || window.pageYOffset || 0;
+                let targetDelta = $deltaY;
+                if (curY + targetDelta > maxY && maxY > 0) {
+                  targetDelta = -Math.abs(targetDelta);
+                } else if (curY + targetDelta < 0) {
+                  targetDelta = Math.abs(targetDelta);
+                }
+                if (maxY > 20) {
+                  window.scrollBy({ top: targetDelta, left: 0, behavior: 'smooth' });
+                  window.dispatchEvent(new Event('scroll', { bubbles: true }));
+                }
+              } catch (e) {}
+            })();
+        """.trimIndent()
+        runCatching { webView.evaluateJavascript(js, null) }
+    }
+
+    private suspend fun runVideoWatchLifecycle(profile: BrowserProfileState) {
+        val slotIdx = profile.index
+        val profileId = profile.id
+        val fallbackTargetMs = (profile.totalScrollSeconds.coerceAtLeast(18)) * 1000L
+        val scrollUpChance = profile.sessionArchetype.scrollUpChance
+
+        // Wait briefly for player UI to mount, then click ONLY Play to start the video
+        val initWait = profile.initialWaitSeconds.coerceIn(3, 8)
+        var snapshot = inspectAndEnsureVideoPlaying(slotIdx, allowClickPlayButton = true)
+        for (sec in initWait downTo 1) {
+            if (!scope.isActive || masterJob?.isActive != true) return
+            updateProfileById(profileId) {
+                it.copy(phase = BrowserPhase.WAITING_10S, phaseRemainingSeconds = sec)
+            }
+            if (!snapshot.playing && !snapshot.ended && sec % 2 == 0) {
+                snapshot = inspectAndEnsureVideoPlaying(slotIdx, allowClickPlayButton = true)
+            }
+            if (sec % 2 == 0) captureSlotPreview(slotIdx)
+            delay(1000L)
+        }
+
+        // Watch full video with normal scrolling only (zero link/page clicks, no hidden tab pause)
+        var elapsedMs = 0L
+        var lastCheckMs = -5_000L
+        var lastScrollMs = 0L
+        var nextScrollGapMs = Random.nextLong(3_500L, 8_500L)
+        var playClickRetries = 0
+
+        while (scope.isActive && masterJob?.isActive == true) {
+            if (elapsedMs - lastCheckMs >= 2_000L) {
+                lastCheckMs = elapsedMs
+                val allowBtnClick = !snapshot.playing && !snapshot.ended && playClickRetries < 6
+                snapshot = inspectAndEnsureVideoPlaying(slotIdx, allowClickPlayButton = allowBtnClick)
+                if (allowBtnClick && !snapshot.playing) {
+                    playClickRetries++
+                }
+            }
+
+            if (shouldFinishVideoWatch(
+                    elapsedMs = elapsedMs,
+                    fallbackTargetMs = fallbackTargetMs,
+                    videoFound = snapshot.found,
+                    videoEnded = snapshot.ended,
+                    videoDurationSec = snapshot.durationSec,
+                    videoCurrentTimeSec = snapshot.currentTimeSec
+                )
+            ) {
+                break
+            }
+
+            val remainingSec = if (snapshot.found && snapshot.durationSec > 5.0) {
+                (snapshot.durationSec - snapshot.currentTimeSec).toInt().coerceAtLeast(0)
+            } else {
+                ((fallbackTargetMs - elapsedMs) / 1000L).toInt().coerceAtLeast(0)
+            }
+            val displayTotalSec = if (snapshot.found && snapshot.durationSec > 5.0) {
+                snapshot.durationSec.toInt().coerceAtLeast(1)
+            } else {
+                profile.totalScrollSeconds.coerceAtLeast(1)
+            }
+
+            if (elapsedMs - lastScrollMs >= nextScrollGapMs) {
+                lastScrollMs = elapsedMs
+                nextScrollGapMs = Random.nextLong(4_000L, 11_000L)
+                val isScrollUp = Random.nextInt(100) < scrollUpChance
+                val delta = if (isScrollUp) -Random.nextInt(70, 240) else Random.nextInt(90, 320)
+                performScrollOnlyNoClick(slotIdx, delta)
+                updateProfileById(profileId) {
+                    it.copy(
+                        phase = BrowserPhase.SCROLLING,
+                        scrollDirection = if (isScrollUp) "Up" else "Down",
+                        scrollElapsedSeconds = (elapsedMs / 1000L).toInt(),
+                        totalScrollSeconds = displayTotalSec,
+                        phaseRemainingSeconds = remainingSec
+                    )
+                }
+                captureSlotPreview(slotIdx)
+            } else {
+                updateProfileById(profileId) {
+                    it.copy(
+                        phase = BrowserPhase.PAUSED,
+                        scrollElapsedSeconds = (elapsedMs / 1000L).toInt(),
+                        totalScrollSeconds = displayTotalSec,
+                        phaseRemainingSeconds = remainingSec
+                    )
+                }
+            }
+
+            delay(1000L)
+            elapsedMs += 1000L
+        }
+
+        if (scope.isActive && masterJob?.isActive == true) {
+            flushAnalyticsEngagement(slotIdx)
+            delay(750L)
+            val engagedTotal = engagedCounter.incrementAndGet()
+            _sessionState.update { it.copy(engagedSessionsCount = engagedTotal) }
+            val completedViews = videoViewsCounter.incrementAndGet()
+            _sessionState.update { it.copy(videoViewsCompleted = completedViews) }
+            if (hasReachedVideoViewTarget(completedViews, activeTargetVideoViews)) {
+                if (completedViews == activeTargetVideoViews) {
+                    addLog("Target video views reached ($completedViews/$activeTargetVideoViews) — stopping automation automatically")
+                    stopAutomation()
+                }
+                return
+            }
+        }
+    }
+
     private suspend fun runSingleProfileLifecycle(profile: BrowserProfileState) {
         val slotIdx = profile.index
         val profileId = profile.id
@@ -1084,8 +1370,8 @@ class BrowserSessionManager(
         waitForInitialPageSettle(
             slotIdx = slotIdx,
             profileId = profileId,
-            maxWaitMs = if (isBounce) 4200L else 8500L,
-            minProgress = if (isBounce) 75 else 90
+            maxWaitMs = if (isBounce && !profile.isVideoSession) 4200L else 8500L,
+            minProgress = if (isBounce && !profile.isVideoSession) 75 else 90
         )
         if (!scope.isActive || masterJob?.isActive != true) return
 
@@ -1099,6 +1385,12 @@ class BrowserSessionManager(
                 addLog("Browser #$slotIdx detected shared IP ($myIp) -> refreshing with new IP", isWarning = true)
                 refreshBrowserWithNewIp(slotIdx)
             }
+        }
+
+        // Video sessions: click Play on load, watch the full video, scroll only (never click links/other controls)
+        if (profile.isVideoSession) {
+            runVideoWatchLifecycle(profile)
+            return
         }
 
         // Quick Bounce (~20% default): single-page glance strictly under 10s so GA4 records it as a natural bounce
@@ -1123,7 +1415,7 @@ class BrowserSessionManager(
             return
         }
 
-        // Engaged Session (~97.1% default): initial reading dwell + realistic scroll/pauses + optional multi-page hops
+        // Engaged Session: initial reading dwell + realistic scroll/pauses + optional multi-page hops
         val initWait = profile.initialWaitSeconds.coerceIn(3, 9)
         for (sec in initWait downTo 1) {
             if (!scope.isActive || masterJob?.isActive != true) return
@@ -1142,7 +1434,7 @@ class BrowserSessionManager(
         val scrollUpChance = profile.sessionArchetype.scrollUpChance
         val isMobile = profile.fingerprint.isMobile
 
-        // Realistic multi-page browsing mix (~1.7-2.2 avg pages/session across engaged visitors)
+        // Realistic multi-page browsing mix (~1.7-2.2 avg pages/session across engaged website visitors)
         val plannedHops = when {
             profile.sessionArchetype == SessionArchetype.SKIM_HOPPER -> Random.nextInt(1, 4)
             profile.sessionArchetype == SessionArchetype.DEEP_EXPLORER -> Random.nextInt(1, 4)
@@ -1243,6 +1535,17 @@ class BrowserSessionManager(
             delay(750L)
             val engagedTotal = engagedCounter.incrementAndGet()
             _sessionState.update { it.copy(engagedSessionsCount = engagedTotal) }
+            if (profile.isVideoSession) {
+                val completedViews = videoViewsCounter.incrementAndGet()
+                _sessionState.update { it.copy(videoViewsCompleted = completedViews) }
+                if (hasReachedVideoViewTarget(completedViews, activeTargetVideoViews)) {
+                    if (completedViews == activeTargetVideoViews) {
+                        addLog("Target video views reached ($completedViews/$activeTargetVideoViews) — stopping automation automatically")
+                        stopAutomation()
+                    }
+                    return
+                }
+            }
         }
     }
 
@@ -2421,6 +2724,35 @@ class BrowserSessionManager(
                 }
             }
             return result
+        }
+
+        internal fun isVideoSessionUrl(url: String, videoUrls: Set<String>): Boolean {
+            if (videoUrls.isEmpty()) return false
+            val normalized = url.trim().trimEnd('/').lowercase()
+            return normalized in videoUrls
+        }
+
+        internal fun hasReachedVideoViewTarget(completedViews: Int, targetViews: Int): Boolean {
+            return targetViews > 0 && completedViews >= targetViews
+        }
+
+        internal fun shouldFinishVideoWatch(
+            elapsedMs: Long,
+            fallbackTargetMs: Long,
+            videoFound: Boolean,
+            videoEnded: Boolean,
+            videoDurationSec: Double,
+            videoCurrentTimeSec: Double,
+            maxVideoWatchMs: Long = 30 * 60 * 1000L
+        ): Boolean {
+            if (elapsedMs >= maxVideoWatchMs) return true
+            if (videoFound && videoEnded) return true
+            if (videoFound && videoDurationSec.isFinite() && videoDurationSec > 5.0) {
+                if (videoCurrentTimeSec >= videoDurationSec - 1.0) return true
+                val maxExpectedMs = ((videoDurationSec + 20.0) * 1000.0).toLong().coerceAtMost(maxVideoWatchMs)
+                return elapsedMs >= maxExpectedMs
+            }
+            return elapsedMs >= fallbackTargetMs
         }
 
         internal fun selectNextUnusedSingleProxyCandidate(

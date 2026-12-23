@@ -79,6 +79,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateVideoUrl(url: String) {
+        viewModelScope.launch {
+            repository.saveVideoUrl(url)
+        }
+    }
+
+    fun updateTargetVideoViews(views: Int) {
+        viewModelScope.launch {
+            repository.saveTargetVideoViews(views.coerceIn(0, 1_000_000))
+        }
+    }
+
     fun selectProfileCount(count: Int) {
         if (count !in listOf(5, 10, 20)) return
         viewModelScope.launch {
@@ -341,8 +353,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun startAutomation() {
         val initialSettings = settings.value
         val parsedUrls = UrlParser.parseLinks(initialSettings.targetUrl)
-        if (parsedUrls.isEmpty()) {
-            _uiMessage.value = "Please enter at least one valid target link first."
+        val parsedVideoUrls = UrlParser.parseLinks(initialSettings.videoUrl)
+        if (parsedUrls.isEmpty() && parsedVideoUrls.isEmpty()) {
+            _uiMessage.value = "Please enter at least one valid website or video link first."
             return
         }
 
@@ -404,8 +417,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 emptyList()
             }
 
+            val startVideoUrls = UrlParser.parseLinks(currentSettings.videoUrl)
             browserManager.startAutomation(
                 targetUrls = parsedUrls,
+                videoUrls = startVideoUrls,
+                targetVideoViews = currentSettings.targetVideoViews,
                 profileCount = currentSettings.profileCount,
                 liveProxies = liveList,
                 customCookies = customCookies,
