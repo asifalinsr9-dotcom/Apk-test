@@ -95,6 +95,7 @@ class ProxyRepository(
                 videoWatchDurationMinutes = (prefs[Keys.VIDEO_WATCH_DURATION_MINUTES] ?: 3).coerceIn(1, 30)
             )
         }
+        .catch { emit(RunnerSettings()) }
 
     suspend fun getAllProxiesSnapshot(): List<ProxyEntity> = proxyDao.getAllProxiesSnapshot()
 
