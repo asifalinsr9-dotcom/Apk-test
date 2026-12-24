@@ -79,24 +79,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateVideoUrl(url: String) {
-        viewModelScope.launch {
-            repository.saveVideoUrl(url)
-        }
-    }
-
-    fun updateTargetVideoViews(views: Int) {
-        viewModelScope.launch {
-            repository.saveTargetVideoViews(views.coerceIn(0, 1_000_000))
-        }
-    }
-
-    fun selectVideoWatchDurationMinutes(minutes: Int) {
-        viewModelScope.launch {
-            repository.saveVideoWatchDurationMinutes(minutes.coerceIn(1, 30))
-        }
-    }
-
     fun selectProfileCount(count: Int) {
         if (count !in listOf(5, 10, 20)) return
         viewModelScope.launch {
@@ -359,9 +341,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun startAutomation() {
         val initialSettings = settings.value
         val parsedUrls = UrlParser.parseLinks(initialSettings.targetUrl)
-        val parsedVideoUrls = UrlParser.parseLinks(initialSettings.videoUrl)
-        if (parsedUrls.isEmpty() && parsedVideoUrls.isEmpty()) {
-            _uiMessage.value = "Please enter at least one valid website or video link first."
+        if (parsedUrls.isEmpty()) {
+            _uiMessage.value = "Please enter at least one valid website link first."
             return
         }
 
@@ -423,12 +404,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 emptyList()
             }
 
-            val startVideoUrls = UrlParser.parseLinks(currentSettings.videoUrl)
             browserManager.startAutomation(
                 targetUrls = parsedUrls,
-                videoUrls = startVideoUrls,
-                targetVideoViews = currentSettings.targetVideoViews,
-                videoWatchDurationMinutes = currentSettings.videoWatchDurationMinutes,
                 profileCount = currentSettings.profileCount,
                 liveProxies = liveList,
                 customCookies = customCookies,

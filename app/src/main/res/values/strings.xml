@@ -11,4 +11,8 @@
     <string name="activate_license">Activate &amp; Unlock Device</string>
     <string name="manage_keys_admin">Key Admin Panel</string>
     <string name="sign_out">Sign Out</string>
+    <string name="top_bar_play">Play</string>
+    <string name="top_bar_stop">Stop</string>
+    <string name="top_bar_status_running">%1$d running • %2$d rotated</string>
+    <string name="top_bar_status_ready">Ready • %1$d browsers</string>
 </resources>

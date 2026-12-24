@@ -1,33 +1,46 @@
 package com.example
 
-import android.content.Context
-import android.os.Build
 import android.os.Bundle
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.Tab
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PlayCircle
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tab
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -36,8 +49,8 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -46,14 +59,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -77,63 +91,11 @@ private enum class AppTab {
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
-        installCrashRecorder(applicationContext)
         super.onCreate(savedInstanceState)
         runCatching { enableEdgeToEdge() }
         setContent {
             ProxyPulseTheme {
                 ProxyPulseApp()
-            }
-        }
-    }
-
-    companion object {
-        private const val CRASH_PREFS = "pp_crash_diag"
-        private const val KEY_LAST_CRASH = "last_crash_trace"
-
-        @Volatile
-        private var crashRecorderInstalled = false
-
-        private fun installCrashRecorder(appContext: Context) {
-            if (crashRecorderInstalled) return
-            synchronized(this) {
-                if (crashRecorderInstalled) return
-                crashRecorderInstalled = true
-                val previous = Thread.getDefaultUncaughtExceptionHandler()
-                Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-                    try {
-                        val trace = buildString {
-                            append("Device: ").append(Build.MANUFACTURER).append(" ")
-                                .append(Build.MODEL).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n")
-                            append("Thread: ").append(thread.name).append("\n\n")
-                            append(android.util.Log.getStackTraceString(throwable))
-                        }.take(3500)
-                        appContext.getSharedPreferences(CRASH_PREFS, Context.MODE_PRIVATE)
-                            .edit()
-                            .putString(KEY_LAST_CRASH, trace)
-                            .commit()
-                    } catch (_: Throwable) {
-                    } finally {
-                        previous?.uncaughtException(thread, throwable)
-                    }
-                }
-            }
-        }
-
-        internal fun readLastCrash(context: Context): String? {
-            return runCatching {
-                context.getSharedPreferences(CRASH_PREFS, Context.MODE_PRIVATE)
-                    .getString(KEY_LAST_CRASH, null)
-                    ?.takeIf { it.isNotBlank() }
-            }.getOrNull()
-        }
-
-        internal fun clearLastCrash(context: Context) {
-            runCatching {
-                context.getSharedPreferences(CRASH_PREFS, Context.MODE_PRIVATE)
-                    .edit()
-                    .remove(KEY_LAST_CRASH)
-                    .apply()
             }
         }
     }
@@ -152,11 +114,9 @@ fun ProxyPulseApp(
     val inspectedSlotIndex by viewModel.inspectedSlotIndex.collectAsStateWithLifecycle()
     val uiMessage by viewModel.uiMessage.collectAsStateWithLifecycle()
 
-    val context = LocalContext.current
-    val clipboardManager = LocalClipboardManager.current
     var currentTab by rememberSaveable { mutableStateOf(AppTab.RUNNER) }
-    var lastCrashTrace by remember { mutableStateOf(MainActivity.readLastCrash(context)) }
     val snackbarHostState = remember { SnackbarHostState() }
+    val focusManager = LocalFocusManager.current
 
     DisposableEffect(Unit) {
         onDispose {
@@ -202,6 +162,18 @@ fun ProxyPulseApp(
             containerColor = MaterialTheme.colorScheme.background,
             contentWindowInsets = WindowInsets.safeDrawing,
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            topBar = {
+                GlobalControlTopBar(
+                    isRunning = sessionState.isRunning,
+                    activeCount = sessionState.profiles.size,
+                    totalRotations = sessionState.totalRotations,
+                    configuredProfiles = settings.profileCount,
+                    onToggleStartStop = {
+                        focusManager.clearFocus()
+                        viewModel.toggleStartStop()
+                    }
+                )
+            },
             bottomBar = {
                 NavigationBar(
                     containerColor = MaterialTheme.colorScheme.surface,
@@ -307,9 +279,6 @@ fun ProxyPulseApp(
                         sessionState = sessionState,
                         requestsRouted = requestsRouted,
                         onUrlChange = viewModel::updateTargetUrl,
-                        onVideoUrlChange = viewModel::updateVideoUrl,
-                        onTargetVideoViewsChange = viewModel::updateTargetVideoViews,
-                        onVideoWatchDurationChange = viewModel::selectVideoWatchDurationMinutes,
                         onTrafficSourceSelect = viewModel::selectTrafficSource,
                         onProxyPoolModeSelect = viewModel::selectProxyPoolMode,
                         onProfileCountSelect = viewModel::selectProfileCount,
@@ -319,7 +288,6 @@ fun ProxyPulseApp(
                         onAutoUtmChange = viewModel::setAutoUtmEnabled,
                         onCookiesToggle = viewModel::setCookiesEnabled,
                         onSaveCookies = { raw -> viewModel.saveAndApplyCookies(raw, enableImmediately = true) },
-                        onToggleStartStop = viewModel::toggleStartStop,
                         onNavigateToProxies = { currentTab = AppTab.PROXIES },
                         onNavigateToBrowsers = { currentTab = AppTab.BROWSERS }
                     )
@@ -364,56 +332,118 @@ fun ProxyPulseApp(
                 onClose = viewModel::closeInspector
             )
         }
-        if (lastCrashTrace != null) {
-            AlertDialog(
-                onDismissRequest = {
-                    MainActivity.clearLastCrash(context)
-                    lastCrashTrace = null
-                },
-                containerColor = MaterialTheme.colorScheme.surface,
-                title = {
+    }
+}
+
+@Composable
+private fun GlobalControlTopBar(
+    isRunning: Boolean,
+    activeCount: Int,
+    totalRotations: Int,
+    configuredProfiles: Int,
+    onToggleStartStop: () -> Unit
+) {
+    val buttonContainer by animateColorAsState(
+        targetValue = if (isRunning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+        label = "global_toggle_container"
+    )
+    val buttonContent by animateColorAsState(
+        targetValue = if (isRunning) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.onPrimary,
+        label = "global_toggle_content"
+    )
+    val statusDotColor by animateColorAsState(
+        targetValue = if (isRunning) EmeraldLive else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+        label = "global_status_dot"
+    )
+
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                )
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(statusDotColor)
+                        )
+                        Text(
+                            text = stringResource(R.string.app_name),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     Text(
-                        text = "Last Crash Log",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface
+                        text = if (isRunning) {
+                            stringResource(R.string.top_bar_status_running, activeCount, totalRotations)
+                        } else {
+                            stringResource(R.string.top_bar_status_ready, configuredProfiles)
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                },
-                text = {
-                    Column(
-                        modifier = Modifier
-                            .heightIn(max = 320.dp)
-                            .verticalScroll(rememberScrollState())
-                    ) {
-                        SelectionContainer {
-                            Text(
-                                text = lastCrashTrace.orEmpty(),
-                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            clipboardManager.setText(AnnotatedString(lastCrashTrace.orEmpty()))
-                        },
-                        modifier = Modifier.testTag("copy_crash_log_button")
-                    ) {
-                        Text("Copy Error")
-                    }
-                },
-                dismissButton = {
-                    TextButton(
-                        onClick = {
-                            MainActivity.clearLastCrash(context)
-                            lastCrashTrace = null
-                        },
-                        modifier = Modifier.testTag("dismiss_crash_log_button")
-                    ) {
-                        Text("Close")
-                    }
                 }
+
+                Button(
+                    onClick = onToggleStartStop,
+                    shape = RoundedCornerShape(50),
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = buttonContainer,
+                        contentColor = buttonContent
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("global_start_stop_button")
+                ) {
+                    Icon(
+                        imageVector = if (isRunning) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                        contentDescription = stringResource(
+                            if (isRunning) R.string.top_bar_stop else R.string.top_bar_play
+                        ),
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(
+                            if (isRunning) R.string.top_bar_stop else R.string.top_bar_play
+                        ),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
+            }
+            HorizontalDivider(
+                thickness = 1.dp,
+                color = MaterialTheme.colorScheme.outlineVariant
             )
         }
     }
