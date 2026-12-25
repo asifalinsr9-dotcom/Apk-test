@@ -122,6 +122,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun selectArticleScrollRangeSeconds(minSeconds: Int, maxSeconds: Int) {
+        val safeMin = minSeconds.coerceIn(5, 120)
+        val safeMax = maxSeconds.coerceIn(safeMin, 120)
+        viewModelScope.launch {
+            repository.saveArticleScrollRangeSeconds(safeMin, safeMax)
+        }
+    }
+
     fun setCookiesEnabled(enabled: Boolean) {
         viewModelScope.launch {
             repository.saveCookiesEnabled(enabled)
@@ -415,6 +423,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 targetBounceRateTenths = currentSettings.targetBounceRateTenths,
                 autoUtmEnabled = currentSettings.autoUtmEnabled,
                 avgSessionDurationMinutes = currentSettings.avgSessionDurationMinutes,
+                articleScrollMinSeconds = currentSettings.articleScrollMinSeconds,
+                articleScrollMaxSeconds = currentSettings.articleScrollMaxSeconds,
                 onSingleProxyUsed = { proxyId, exitIp ->
                     pendingLockedSingleIds.add(proxyId)
                     proxies.value.firstOrNull { it.id == proxyId }?.let { entity ->

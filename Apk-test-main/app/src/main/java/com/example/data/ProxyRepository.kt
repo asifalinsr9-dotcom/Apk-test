@@ -29,7 +29,9 @@ data class RunnerSettings(
     val savedLicenseKey: String = "",
     val targetBounceRateTenths: Int = 200,
     val autoUtmEnabled: Boolean = true,
-    val avgSessionDurationMinutes: Int = 3
+    val avgSessionDurationMinutes: Int = 3,
+    val articleScrollMinSeconds: Int = 20,
+    val articleScrollMaxSeconds: Int = 30
 ) {
     val targetBouncePercent: Float
         get() = targetBounceRateTenths.coerceIn(0, 400) / 10f
@@ -54,6 +56,8 @@ class ProxyRepository(
         val TARGET_BOUNCE_RATE_TENTHS = intPreferencesKey("target_bounce_rate_tenths")
         val AUTO_UTM_ENABLED = booleanPreferencesKey("auto_utm_enabled")
         val AVG_SESSION_DURATION_MINUTES = intPreferencesKey("avg_session_duration_minutes")
+        val ARTICLE_SCROLL_MIN_SECONDS = intPreferencesKey("article_scroll_min_seconds")
+        val ARTICLE_SCROLL_MAX_SECONDS = intPreferencesKey("article_scroll_max_seconds")
     }
 
     val allProxies: Flow<List<ProxyEntity>> = proxyDao.observeAllProxies()
@@ -72,6 +76,8 @@ class ProxyRepository(
             val savedPoolMode = prefs[Keys.PROXY_POOL_MODE]?.let { name ->
                 runCatching { ProxyPoolMode.valueOf(name) }.getOrNull()
             } ?: ProxyPoolMode.ROTATING
+            val savedMinScrollSec = (prefs[Keys.ARTICLE_SCROLL_MIN_SECONDS] ?: 20).coerceIn(5, 120)
+            val savedMaxScrollSec = (prefs[Keys.ARTICLE_SCROLL_MAX_SECONDS] ?: 30).coerceIn(savedMinScrollSec, 120)
             RunnerSettings(
                 targetUrl = prefs[Keys.TARGET_URL] ?: "https://example.com",
                 profileCount = (prefs[Keys.PROFILE_COUNT] ?: 5).let { if (it in listOf(5, 10, 20)) it else 5 },
@@ -83,7 +89,9 @@ class ProxyRepository(
                 savedLicenseKey = prefs[Keys.SAVED_LICENSE_KEY] ?: "",
                 targetBounceRateTenths = (prefs[Keys.TARGET_BOUNCE_RATE_TENTHS] ?: 200).coerceIn(0, 400),
                 autoUtmEnabled = prefs[Keys.AUTO_UTM_ENABLED] ?: true,
-                avgSessionDurationMinutes = (prefs[Keys.AVG_SESSION_DURATION_MINUTES] ?: 3).coerceIn(1, 10)
+                avgSessionDurationMinutes = (prefs[Keys.AVG_SESSION_DURATION_MINUTES] ?: 3).coerceIn(1, 10),
+                articleScrollMinSeconds = savedMinScrollSec,
+                articleScrollMaxSeconds = savedMaxScrollSec
             )
         }
         .catch { emit(RunnerSettings()) }
@@ -199,6 +207,15 @@ class ProxyRepository(
     suspend fun saveAvgSessionDurationMinutes(minutes: Int) {
         context.dataStore.edit { prefs ->
             prefs[Keys.AVG_SESSION_DURATION_MINUTES] = minutes.coerceIn(1, 10)
+        }
+    }
+
+    suspend fun saveArticleScrollRangeSeconds(minSeconds: Int, maxSeconds: Int) {
+        val safeMin = minSeconds.coerceIn(5, 120)
+        val safeMax = maxSeconds.coerceIn(safeMin, 120)
+        context.dataStore.edit { prefs ->
+            prefs[Keys.ARTICLE_SCROLL_MIN_SECONDS] = safeMin
+            prefs[Keys.ARTICLE_SCROLL_MAX_SECONDS] = safeMax
         }
     }
 }

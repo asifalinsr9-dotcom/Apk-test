@@ -118,6 +118,7 @@ fun RunnerDashboardScreen(
     onDirectFallbackChange: (Boolean) -> Unit,
     onTargetBounceRateChange: (Int) -> Unit,
     onAvgSessionDurationChange: (Int) -> Unit,
+    onArticleScrollRangeChange: (minSeconds: Int, maxSeconds: Int) -> Unit,
     onAutoUtmChange: (Boolean) -> Unit,
     onCookiesToggle: (Boolean) -> Unit,
     onSaveCookies: (String) -> Unit,
@@ -900,6 +901,161 @@ fun RunnerDashboardScreen(
                             }
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    val minScrollSec = settings.articleScrollMinSeconds.coerceIn(5, 120)
+                    val maxScrollSec = settings.articleScrollMaxSeconds.coerceIn(minScrollSec, 120)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Schedule,
+                                contentDescription = "Article stay and scroll time",
+                                tint = ElectricCyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Article Stay & Scroll Time",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        StatusPill(
+                            label = "${minScrollSec}s – ${maxScrollSec}s",
+                            color = ElectricCyan,
+                            containerColor = ElectricCyanContainer,
+                            dot = false
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "First stays & scrolls ${minScrollSec}s–${maxScrollSec}s on the landing URL before clicking another article, then stays & scrolls ${minScrollSec}s–${maxScrollSec}s on that article too.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val scrollPresets = listOf(
+                            (15 to 25) to "15–25s",
+                            (20 to 30) to "20–30s",
+                            (30 to 45) to "30–45s",
+                            (45 to 60) to "45–60s"
+                        )
+                        scrollPresets.forEach { (range, label) ->
+                            val isSelected = minScrollSec == range.first && maxScrollSec == range.second
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable(enabled = !sessionState.isRunning) {
+                                        onArticleScrollRangeChange(range.first, range.second)
+                                    }
+                                    .testTag("article_scroll_preset_${range.first}_${range.second}"),
+                                color = if (isSelected) ElectricCyanContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) ElectricCyan else MaterialTheme.colorScheme.outline
+                                )
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 9.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isSelected) ElectricCyan else MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Min Stay / Scroll",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "${minScrollSec}s",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = ElectricCyan,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Slider(
+                        value = minScrollSec.toFloat(),
+                        onValueChange = { raw ->
+                            val nextMin = raw.roundToInt().coerceIn(5, 90)
+                            val nextMax = maxOf(maxScrollSec, nextMin).coerceIn(nextMin, 120)
+                            onArticleScrollRangeChange(nextMin, nextMax)
+                        },
+                        valueRange = 5f..90f,
+                        enabled = !sessionState.isRunning,
+                        colors = SliderDefaults.colors(
+                            thumbColor = ElectricCyan,
+                            activeTrackColor = ElectricCyan,
+                            inactiveTrackColor = MaterialTheme.colorScheme.surfaceVariant
+                        ),
+                        modifier = Modifier.testTag("article_scroll_min_slider")
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Max Stay / Scroll",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "${maxScrollSec}s",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = EmeraldLive,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Slider(
+                        value = maxScrollSec.toFloat(),
+                        onValueChange = { raw ->
+                            val nextMax = raw.roundToInt().coerceIn(5, 120)
+                            val nextMin = minOf(minScrollSec, nextMax).coerceIn(5, nextMax)
+                            onArticleScrollRangeChange(nextMin, nextMax)
+                        },
+                        valueRange = 5f..120f,
+                        enabled = !sessionState.isRunning,
+                        colors = SliderDefaults.colors(
+                            thumbColor = EmeraldLive,
+                            activeTrackColor = EmeraldLive,
+                            inactiveTrackColor = MaterialTheme.colorScheme.surfaceVariant
+                        ),
+                        modifier = Modifier.testTag("article_scroll_max_slider")
+                    )
                 }
             }
         }
@@ -1143,7 +1299,7 @@ fun RunnerDashboardScreen(
                     val bncPct = String.format(Locale.US, "%.1f%%", settings.targetBouncePercent)
                     Text(
                         text = "1. Open ${settings.profileCount} browsers ($explorerCount Article Explorers + organic Brief/Standard/Deep Readers).\n" +
-                            "2. Paces traffic smoothly around $engPct Engagement & $bncPct Bounce: engaged visitors read 20s–3.5m with natural scrolls, pauses, internal page hops, and GA4 unload flush; ~$bncPct exit in 3–6s as natural bounces.\n" +
+                            "2. Paces traffic smoothly around $engPct Engagement & $bncPct Bounce: engaged visitors stay & scroll ${settings.articleScrollMinSeconds}s–${settings.articleScrollMaxSeconds}s per page before clicking internal articles, then scroll ${settings.articleScrollMinSeconds}s–${settings.articleScrollMaxSeconds}s there too; ~$bncPct exit in 3–6s as natural bounces.\n" +
                             "3. Each finished browser immediately rotates to a fresh IP, UA, Canvas, WebGL, Screen Size & URL.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant

@@ -640,22 +640,48 @@ class ProxyAndFingerprintTest {
     }
 
     @Test
-    fun articleNavigationPacing_enforcesTwentyToThirtySecondScrollBeforeAndAfterClick() {
+    fun articleNavigationPacing_enforcesConfiguredScrollRangeBeforeAndAfterClick() {
+        val defaultSettings = com.example.data.RunnerSettings()
+        assertEquals(20, defaultSettings.articleScrollMinSeconds)
+        assertEquals(30, defaultSettings.articleScrollMaxSeconds)
+
         val rng = kotlin.random.Random(20261225)
         repeat(200) {
-            val ms = com.example.browser.BrowserSessionManager.pickArticleScrollDurationMs(rng)
-            assertTrue("Expected scroll duration in 20s..30s, got ${ms}ms", ms in 20_000L..30_000L)
+            val ms = com.example.browser.BrowserSessionManager.pickArticleScrollDurationMs(random = rng)
+            assertTrue("Expected default scroll duration in 20s..30s, got ${ms}ms", ms in 20_000L..30_000L)
+
+            val customMs = com.example.browser.BrowserSessionManager.pickArticleScrollDurationMs(
+                minSeconds = 40,
+                maxSeconds = 60,
+                random = rng
+            )
+            assertTrue("Expected custom scroll duration in 40s..60s, got ${customMs}ms", customMs in 40_000L..60_000L)
         }
 
-        // Never navigate before scrolling at least 20s on current page
+        // Inverted min/max safely locks to minSeconds
+        assertEquals(
+            50_000L,
+            com.example.browser.BrowserSessionManager.pickArticleScrollDurationMs(
+                minSeconds = 50,
+                maxSeconds = 30,
+                random = rng
+            )
+        )
+
+        // Never navigate before scrolling at least minSeconds on current page
         assertTrue(!com.example.browser.BrowserSessionManager.shouldNavigateToNextArticle(0L, 120_000L))
         assertTrue(!com.example.browser.BrowserSessionManager.shouldNavigateToNextArticle(19_999L, 120_000L))
 
-        // Never navigate if fewer than 20s remain to scroll on the next article
+        // Never navigate if fewer than minSeconds remain to scroll on the next article
         assertTrue(!com.example.browser.BrowserSessionManager.shouldNavigateToNextArticle(25_000L, 19_999L))
 
-        // Allow navigation once >= 20s scrolled on current page AND >= 20s remain for the next article
+        // Allow navigation once >= minSeconds scrolled on current page AND >= minSeconds remain for the next article
         assertTrue(com.example.browser.BrowserSessionManager.shouldNavigateToNextArticle(20_000L, 20_000L))
         assertTrue(com.example.browser.BrowserSessionManager.shouldNavigateToNextArticle(28_000L, 90_000L))
+
+        // Custom minSeconds threshold (e.g. 40s)
+        assertTrue(!com.example.browser.BrowserSessionManager.shouldNavigateToNextArticle(39_999L, 120_000L, minSeconds = 40))
+        assertTrue(!com.example.browser.BrowserSessionManager.shouldNavigateToNextArticle(45_000L, 39_999L, minSeconds = 40))
+        assertTrue(com.example.browser.BrowserSessionManager.shouldNavigateToNextArticle(40_000L, 40_000L, minSeconds = 40))
     }
 }

@@ -142,6 +142,8 @@ data class RunnerSessionState(
     val localTunnelPort: Int? = null,
     val targetBounceRateTenths: Int = 200,
     val avgSessionDurationMinutes: Int = 3,
+    val articleScrollMinSeconds: Int = 20,
+    val articleScrollMaxSeconds: Int = 30,
     val engagedSessionsCount: Int = 0,
     val bouncedSessionsCount: Int = 0,
     val profiles: List<BrowserProfileState> = emptyList(),
@@ -196,6 +198,8 @@ class BrowserSessionManager(
     private var activeAllowDirectFallback: Boolean = true
     private var activeTargetBounceRateTenths: Int = 200
     private var activeAvgSessionDurationMinutes: Int = 3
+    private var activeArticleScrollMinSeconds: Int = DEFAULT_MIN_ARTICLE_SCROLL_SECONDS
+    private var activeArticleScrollMaxSeconds: Int = DEFAULT_MAX_ARTICLE_SCROLL_SECONDS
     private var activeAutoUtmEnabled: Boolean = true
     private val pacingLock = Any()
     private var plannedSessionsCount: Int = 0
@@ -277,6 +281,8 @@ class BrowserSessionManager(
         allowDirectFallback: Boolean = true,
         targetBounceRateTenths: Int = 200,
         avgSessionDurationMinutes: Int = 3,
+        articleScrollMinSeconds: Int = DEFAULT_MIN_ARTICLE_SCROLL_SECONDS,
+        articleScrollMaxSeconds: Int = DEFAULT_MAX_ARTICLE_SCROLL_SECONDS,
         autoUtmEnabled: Boolean = true,
         onSingleProxyUsed: (proxyId: Long, exitIp: String?) -> Unit = { _, _ -> }
     ) {
@@ -291,6 +297,10 @@ class BrowserSessionManager(
         activeAllowDirectFallback = allowDirectFallback
         activeTargetBounceRateTenths = targetBounceRateTenths.coerceIn(0, 400)
         activeAvgSessionDurationMinutes = avgSessionDurationMinutes.coerceIn(1, 10)
+        val safeScrollMinSec = articleScrollMinSeconds.coerceIn(5, 120)
+        val safeScrollMaxSec = articleScrollMaxSeconds.coerceIn(safeScrollMinSec, 120)
+        activeArticleScrollMinSeconds = safeScrollMinSec
+        activeArticleScrollMaxSeconds = safeScrollMaxSec
         activeAutoUtmEnabled = autoUtmEnabled
         onSingleProxyUsedCallback = onSingleProxyUsed
         directSessionIp = null
@@ -320,7 +330,8 @@ class BrowserSessionManager(
             val targetBounceStr = String.format(java.util.Locale.US, "%.1f", activeTargetBounceRateTenths / 10.0)
             addLog(
                 "Launching $profileCount browsers ($explorerTargetCount Article Explorers) • " +
-                    "Target: $targetEngStr% Eng / $targetBounceStr% Bounce • Mode: ${proxyPoolMode.label} • Source: ${trafficSource.label}" +
+                    "Target: $targetEngStr% Eng / $targetBounceStr% Bounce • Scroll/Click: ${activeArticleScrollMinSeconds}s-${activeArticleScrollMaxSeconds}s • " +
+                    "Mode: ${proxyPoolMode.label} • Source: ${trafficSource.label}" +
                     if (customCookies.isNotEmpty()) " • ${customCookies.size} cookies" else ""
             )
 
@@ -441,6 +452,8 @@ class BrowserSessionManager(
                     localTunnelPort = tunnelPort,
                     targetBounceRateTenths = activeTargetBounceRateTenths,
                     avgSessionDurationMinutes = activeAvgSessionDurationMinutes,
+                    articleScrollMinSeconds = activeArticleScrollMinSeconds,
+                    articleScrollMaxSeconds = activeArticleScrollMaxSeconds,
                     engagedSessionsCount = 0,
                     bouncedSessionsCount = 0,
                     profiles = initialProfiles
@@ -1134,7 +1147,12 @@ class BrowserSessionManager(
 
         var elapsedMs = 0L
         val targetMs = (profile.totalScrollSeconds.coerceAtLeast(18)) * 1000L
-        val idleWindows = planEngagementIdleWindows(targetMs)
+        val scrollMinSec = activeArticleScrollMinSeconds
+        val scrollMaxSec = activeArticleScrollMaxSeconds
+        val idleWindows = planEngagementIdleWindows(
+            totalSessionMs = targetMs,
+            minOpenActiveMs = scrollMaxSec * 1000L
+        )
         val scrollUpChance = profile.sessionArchetype.scrollUpChance
         val isMobile = profile.fingerprint.isMobile
 
@@ -1153,8 +1171,9 @@ class BrowserSessionManager(
         var currentPageScrollMs = 0L
 
         if (plannedHops > 0 && scope.isActive && masterJob?.isActive == true && elapsedMs < targetMs) {
-            // Always scroll naturally on the landing URL for 20-30s BEFORE clicking any internal article
-            val landingScrollMs = pickArticleScrollDurationMs().coerceAtMost(targetMs - elapsedMs)
+            // Always scroll naturally on the landing URL for the configured min..max seconds BEFORE clicking any internal article
+            val landingScrollMs = pickArticleScrollDurationMs(scrollMinSec, scrollMaxSec)
+                .coerceAtMost(targetMs - elapsedMs)
             addLog(
                 "Browser #$slotIdx scrolling landing page for ${landingScrollMs / 1000L}s before clicking next article"
             )
@@ -1174,7 +1193,7 @@ class BrowserSessionManager(
 
         for (hop in 1..plannedHops) {
             if (!scope.isActive || masterJob?.isActive != true) break
-            if (!shouldNavigateToNextArticle(currentPageScrollMs, targetMs - elapsedMs)) break
+            if (!shouldNavigateToNextArticle(currentPageScrollMs, targetMs - elapsedMs, scrollMinSec)) break
 
             val articleUrl = findRandomInternalArticleUrl(slotIdx, visitedArticleUrls)
             if (articleUrl.isNullOrBlank()) break
@@ -1183,7 +1202,7 @@ class BrowserSessionManager(
             scrollLinkIntoViewAndAim(slotIdx, articleUrl, isMobile)
             delay(Random.nextLong(650L, 1500L))
 
-            val nextArticleScrollMs = pickArticleScrollDurationMs()
+            val nextArticleScrollMs = pickArticleScrollDurationMs(scrollMinSec, scrollMaxSec)
             val settlePauseSec = Random.nextInt(2, 5)
             val prevPageScrollSec = (currentPageScrollMs / 1000L).toInt()
             updateProfileById(profileId) {
@@ -2372,11 +2391,15 @@ class BrowserSessionManager(
          */
         internal fun planEngagementIdleWindows(
             totalSessionMs: Long,
-            random: Random = Random.Default
+            random: Random = Random.Default,
+            minOpenActiveMs: Long = MAX_ARTICLE_SCROLL_MS
         ): List<EngagementIdleWindow> {
             if (totalSessionMs < 32_000L) return emptyList()
 
-            val openActiveBufferMs = maxOf(MAX_ARTICLE_SCROLL_MS, (totalSessionMs * 0.17).toLong())
+            val openActiveBufferMs = maxOf(
+                minOpenActiveMs.coerceAtLeast(MIN_ARTICLE_SCROLL_MS),
+                (totalSessionMs * 0.17).toLong()
+            )
             val closeActiveBufferMs = maxOf(8_000L, (totalSessionMs * 0.10).toLong())
             val usableSpanMs = totalSessionMs - openActiveBufferMs - closeActiveBufferMs
             if (usableSpanMs < 10_000L) return emptyList()
@@ -2466,19 +2489,30 @@ class BrowserSessionManager(
             return proxyPoolMode == ProxyPoolMode.SINGLE && hadLiveProxies && nextProxy == null
         }
 
-        internal const val MIN_ARTICLE_SCROLL_MS = 20_000L
-        internal const val MAX_ARTICLE_SCROLL_MS = 30_000L
+        internal const val DEFAULT_MIN_ARTICLE_SCROLL_SECONDS = 20
+        internal const val DEFAULT_MAX_ARTICLE_SCROLL_SECONDS = 30
+        internal const val MIN_ARTICLE_SCROLL_MS = DEFAULT_MIN_ARTICLE_SCROLL_SECONDS * 1000L
+        internal const val MAX_ARTICLE_SCROLL_MS = DEFAULT_MAX_ARTICLE_SCROLL_SECONDS * 1000L
 
-        internal fun pickArticleScrollDurationMs(random: Random = Random.Default): Long {
-            return random.nextLong(MIN_ARTICLE_SCROLL_MS, MAX_ARTICLE_SCROLL_MS + 1L)
+        internal fun pickArticleScrollDurationMs(
+            minSeconds: Int = DEFAULT_MIN_ARTICLE_SCROLL_SECONDS,
+            maxSeconds: Int = DEFAULT_MAX_ARTICLE_SCROLL_SECONDS,
+            random: Random = Random.Default
+        ): Long {
+            val safeMinSec = minSeconds.coerceIn(5, 120)
+            val safeMaxSec = maxSeconds.coerceIn(safeMinSec, 120)
+            val minMs = safeMinSec * 1000L
+            val maxMs = safeMaxSec * 1000L
+            return if (minMs >= maxMs) minMs else random.nextLong(minMs, maxMs + 1L)
         }
 
         internal fun shouldNavigateToNextArticle(
             currentPageScrollMs: Long,
-            remainingSessionMs: Long
+            remainingSessionMs: Long,
+            minSeconds: Int = DEFAULT_MIN_ARTICLE_SCROLL_SECONDS
         ): Boolean {
-            return currentPageScrollMs >= MIN_ARTICLE_SCROLL_MS &&
-                remainingSessionMs >= MIN_ARTICLE_SCROLL_MS
+            val minMs = minSeconds.coerceIn(5, 120) * 1000L
+            return currentPageScrollMs >= minMs && remainingSessionMs >= minMs
         }
 
         internal fun isAnalyticsVisitorCookieName(name: String): Boolean {
