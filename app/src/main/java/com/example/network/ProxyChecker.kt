@@ -28,8 +28,15 @@ data class IpGeoInfo(
     val countryCode: String,
     val timezone: String,
     val isp: String,
-    val isHosting: Boolean
+    val isHosting: Boolean,
+    val city: String = ""
 ) {
+    val hasCity: Boolean
+        get() = city.isNotBlank() &&
+            !city.equals("unknown", ignoreCase = true) &&
+            !city.equals("not set", ignoreCase = true) &&
+            !city.equals("(not set)", ignoreCase = true)
+
     val timezoneOffsetMinutes: Int
         get() {
             val tz = TimeZone.getTimeZone(timezone)
@@ -247,6 +254,9 @@ object ProxyChecker {
                 .ifBlank { extractJsonString("country") }
         ).orEmpty()
 
+        val city = extractJsonString("city")
+            .ifBlank { extractJsonString("city_name") }
+
         // ipwho.is nests "timezone": { "id": "Europe/London", ... }, while ipapi.co / ipinfo.io / geojs use "timezone": "Europe/London"
         val nestedTz = Regex(""""timezone"\s*:\s*\{[^}]*"id"\s*:\s*"([^"]+)"""")
             .find(trimmed)
@@ -279,7 +289,8 @@ object ProxyChecker {
             countryCode = country.ifBlank { "US" },
             timezone = timezone.ifBlank { "America/New_York" },
             isp = isp,
-            isHosting = isHosting
+            isHosting = isHosting,
+            city = city
         )
     }
 
