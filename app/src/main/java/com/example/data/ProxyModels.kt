@@ -281,7 +281,29 @@ enum class TrafficSource(
     FACEBOOK("Facebook", "https://l.facebook.com/", "facebook / social", "facebook", "social", "social_feed"),
     PINTEREST("Pinterest", "https://www.pinterest.com/", "pinterest / social", "pinterest", "social", "pin_discovery"),
     TWITTER("Twitter", "https://t.co/", "twitter / social", "twitter", "social", "social_share"),
-    DIRECT("Direct (None)", null, "direct / none", null, null, null);
+    YOUTUBE("YouTube", "https://www.youtube.com/", "youtube / social", "youtube", "social", "video_referral"),
+    REFERRAL("Referral", "https://www.reddit.com/", "referral / web", "referral", "referral", "web_referral"),
+    DIRECT("Direct (None)", null, "direct / none", null, null, null),
+    MIX("Mix (All Sources)", null, "mix / auto", null, null, null),
+    MEDIAVINE("Mediavine (Journey)", null, "mediavine / auto", null, null, null);
+
+    fun resolveForSession(): TrafficSource {
+        if (this == MEDIAVINE) {
+            val roll = kotlin.random.Random.nextInt(100)
+            return when {
+                roll < 45 -> GOOGLE_SEARCH
+                roll < 60 -> BING_SEARCH
+                roll < 75 -> PINTEREST
+                roll < 85 -> FACEBOOK
+                roll < 90 -> YOUTUBE
+                roll < 95 -> REFERRAL
+                else -> DIRECT
+            }
+        }
+        if (this != MIX) return this
+        val pool = entries.filter { it != MIX && it != MEDIAVINE }
+        return pool.random()
+    }
 
     fun appendUtmParamsIfMissing(rawUrl: String): String {
         val src = utmSource ?: return rawUrl
