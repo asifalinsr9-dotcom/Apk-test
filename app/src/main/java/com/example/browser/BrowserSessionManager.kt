@@ -632,9 +632,10 @@ class BrowserSessionManager(
             timezoneOffsetMinutes = resolvedOffset,
             countryCode = hintCc
         )
+        val effectiveSource = trafficSource.resolveForSession()
         val rawChosenUrl = cleanedUrls.random()
         val chosenUrl = if (activeAutoUtmEnabled) {
-            trafficSource.appendUtmParamsIfMissing(rawChosenUrl)
+            effectiveSource.appendUtmParamsIfMissing(rawChosenUrl)
         } else {
             rawChosenUrl
         }
@@ -679,7 +680,7 @@ class BrowserSessionManager(
             initialWaitSeconds = initialWait,
             pagesVisitedCount = 1,
             customCookieCount = cookieCount,
-            trafficSource = trafficSource,
+            trafficSource = effectiveSource,
             phase = BrowserPhase.LOADING,
             phaseRemainingSeconds = initialWait,
             totalScrollSeconds = scrollTotal,
@@ -759,6 +760,18 @@ class BrowserSessionManager(
                 if (result.isLive && !freshIp.isNullOrBlank()) {
                     verifiedProxyIps[candidate.id] = freshIp
                     val enrichedCandidate = candidate.copy(exitIp = freshIp)
+                    val hintCc = ProxyChecker.parseCountryHintFromUsername(candidate.username)
+                    val geo = ProxyChecker.lookupIpGeo(freshIp, hintCc)
+                    if (geo != null && !geo.hasCity) {
+                        if (lastResortFallback == null) {
+                            lastResortFallback = enrichedCandidate to freshIp
+                        }
+                        addLog(
+                            "Browser #$slotIdx: IP $freshIp has no City GeoIP, picking another proxy...",
+                            isWarning = true
+                        )
+                        continue
+                    }
 
                     val status = ipAllocationMutex.withLock {
                         val usedIpsNow = activeSlotIps.filterKeys { it != slotIdx }.values.toSet()
@@ -935,9 +948,10 @@ class BrowserSessionManager(
             slotProfileIds[slotIdx] = currentProfile.id
             createAndLaunchWebView(currentProfile, currentProfile.currentUrl)
             val geoSuffix = currentProfile.ipGeoInfo?.summaryBadge?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+            val noCityTag = if (currentProfile.ipGeoInfo != null && !currentProfile.ipGeoInfo.hasCity) " • No City GeoIP" else ""
             addLog(
-                "Browser #$slotIdx opened ${currentProfile.currentUrl} (${currentProfile.sessionArchetype.label}) • IP ${currentProfile.currentExitIp ?: "Direct"}$geoSuffix",
-                isWarning = currentProfile.ipGeoInfo?.isHosting == true
+                "Browser #$slotIdx opened ${currentProfile.currentUrl} (${currentProfile.sessionArchetype.label}) • IP ${currentProfile.currentExitIp ?: "Direct"}$geoSuffix$noCityTag",
+                isWarning = currentProfile.ipGeoInfo?.isHosting == true || currentProfile.ipGeoInfo?.hasCity == false
             )
 
             // Execute randomized non-repetitive browser lifecycle
