@@ -278,10 +278,14 @@ enum class TrafficSource(
 ) {
     GOOGLE_SEARCH("Google Search", "https://www.google.com/", "google / organic", "google", "organic", "organic_search"),
     BING_SEARCH("Bing Search", "https://www.bing.com/", "bing / organic", "bing", "organic", "bing_search"),
+    YAHOO("Yahoo Search", "https://search.yahoo.com/", "yahoo / organic", "yahoo", "organic", "yahoo_search"),
+    DUCKDUCKGO("DuckDuckGo", "https://duckduckgo.com/", "duckduckgo / organic", "duckduckgo", "organic", "ddg_search"),
+    ECOSIA("Ecosia", "https://www.ecosia.org/", "ecosia.org / organic", "ecosia.org", "organic", "ecosia_search"),
     FACEBOOK("Facebook", "https://l.facebook.com/", "facebook / social", "facebook", "social", "social_feed"),
-    PINTEREST("Pinterest", "https://www.pinterest.com/", "pinterest / social", "pinterest", "social", "pin_discovery"),
+    PINTEREST("Pinterest", "https://www.pinterest.com/", "pinterest / organic", "pinterest", "organic", "pin_discovery"),
     TWITTER("Twitter", "https://t.co/", "twitter / social", "twitter", "social", "social_share"),
-    YOUTUBE("YouTube", "https://www.youtube.com/", "youtube / social", "youtube", "social", "video_referral"),
+    YOUTUBE("YouTube", "https://www.youtube.com/", "youtube / video", "youtube", "video", "video_referral"),
+    CHATGPT("ChatGPT", "https://chatgpt.com/", "chatgpt.com / ai-assistant", "chatgpt.com", "ai-assistant", "ai_referral"),
     REFERRAL("Referral", "https://www.reddit.com/", "referral / web", "referral", "referral", "web_referral"),
     DIRECT("Direct (None)", null, "direct / none", null, null, null),
     MIX("Mix (All Sources)", null, "mix / auto", null, null, null),
@@ -291,13 +295,16 @@ enum class TrafficSource(
         if (this == MEDIAVINE) {
             val roll = kotlin.random.Random.nextInt(100)
             return when {
-                roll < 45 -> GOOGLE_SEARCH
-                roll < 60 -> BING_SEARCH
+                roll < 30 -> GOOGLE_SEARCH
+                roll < 40 -> BING_SEARCH
+                roll < 48 -> YAHOO
+                roll < 55 -> DUCKDUCKGO
+                roll < 60 -> ECOSIA
                 roll < 75 -> PINTEREST
-                roll < 85 -> FACEBOOK
+                roll < 83 -> FACEBOOK
                 roll < 90 -> YOUTUBE
-                roll < 95 -> REFERRAL
-                else -> DIRECT
+                roll < 95 -> CHATGPT
+                else -> REFERRAL
             }
         }
         if (this != MIX) return this
